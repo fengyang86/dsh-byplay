@@ -32,7 +32,7 @@
 - **转正**：右侧栏标签顶部有一条“临时会话”工具条，点 **“转为普通会话”** 后，插件用原生 `sessionController.fork`（不传 `origin`）生成一个**新的普通会话**进入左侧列表，然后归档旧 side 会话并切到新会话。`SessionHeader.origin` 不可改，所以转正一定会产生新的 session id；fork 只复制到“最新已完成轮次”的边界，运行中的轮次不会带过去（运行中按钮禁用）。新普通会话继承该侧聊当前的 Agent 预设、模型与推理强度、权限预设。`byplay` 也有对应的 `promote` action。
 - **物理删除**：用户可在左侧会话行的 `…` 菜单选 **“永久删除会话”**（行内二次确认），或点击右侧栏“临时会话”工具条的 **“永久删除”**。Host 会删除会话日志目录、投影缓存文件 `storages/session_projcache/sessions/<id>.json`、Workspace 成员关系、归档/置顶记录，并发出 `api-session/removed` 让界面刷新。`byplay` 的 `delete` action 需要 `confirm: true`。
   - DSH 当前**没有**会话删除/保留的 API，这是插件自带的 out-of-band 清理；只处理本插件了解的 DSH 日志、投影缓存和 Workspace 注册表，不处理第三方插件自己的数据（例如 rewind 快照、共享附件）。
-  - **已加载在当前 Host 进程中的会话**：插件在创建 Agent 时保留了 DSH 返回的 `AgentHandle`；删除时先调用 `handle.dispose()` 释放活动 Agent（停止循环、从 Store 摘除、关闭写句柄），随后**当场**完成物理删除。若该 Agent 早于本插件代已加载（例如插件热重载前就存在、没有捕获到 handle），则回退为旧路径：立即归档隐藏并写入 `DSH_HOME/storages/dsh-byplay.json`，下次启动 DSH 时完成物理删除。未加载的冷会话一直当场删除。
+  - **已加载在当前 Host 进程中的会话**：插件在创建或恢复 Agent 时保留了 DSH 返回的 `AgentHandle`；删除时先调用 `handle.dispose()` 释放活动 Agent（停止循环、从 Store 摘除、关闭写句柄），随后**当场**完成物理删除。若 Agent 已不存在、但 Session 对象仍挂在 `ctx.sessions` 中，插件会在 Session 进入 Store 时保留 `sessions.enter()` 返回的公开卸载 disposer，用它把该 Session 从 Store 摘除，再当场完成物理删除。若 Agent 仍在创建途中（`agents.create/resume/createFromData` 尚未返回），删除会被拒绝，等待 Agent 加载完成后再重试。只有加载早于本插件代、因而没有捕获到释放能力的 Agent/Session（例如插件在 DSH 运行中安装或热重载之前就已加载的会话）才回退：立即归档隐藏并写入 `DSH_HOME/storages/dsh-byplay.json`，下次启动 DSH 时完成物理删除；返回的 `pending_reason` 会标明原因（`agent-handle-not-captured`、`session-detach-not-captured`、`release-incomplete` 或 `session-still-live`）。未加载的冷会话一直当场删除。
   - 运行中的会话拒绝删除（先停止本轮）；subagent 会话拒绝删除（由父会话管理）；不能删除正在查看的主会话（先切换到其他会话）；`byplay` 不能删除调用者自己。
 
 ## 智能体会话工具：`byplay`
@@ -49,7 +49,7 @@ Host 半边注册一个模型可见工具 `byplay`，只操作**普通用户可�
 | `status` | 查看一个或多个目标会话：是否运行、是否归档、来源、最近助手回答（最多 4000 字符，超出标 `truncated`），以及工具派发任务的完成状态 | `session_ids?` / `session_id?` |
 | `wait` | 等待本工具派发的任务完成，或超时返回状态。完成判定基于派发前序列水位之后是否提交 `turn/end`，避免刚入队时误判完成 | `session_ids`（最多 12 个）、`timeout_ms?`（默认 60000，最大 300000；0 只检查一次） |
 | `promote` | 把一个临时 side 会话转为新的普通会话：原生 fork（不带 origin）进左侧列表并归档旧 side；运行中拒绝；新会话继承该侧聊当前的 Agent 预设、模型/推理强度和权限预设 | `session_id` → `session_id`（新普通会话）、`promoted_from`、`origin: 'ordinary'`、`listed_in_sidebar: true`、`side_archived`，以及继承的设置与 `settings_warnings?` |
-| `delete` | **物理删除**一个会话（日志、投影缓存、Workspace 成员、归档/置顶记录）；必须显式 `confirm: true`；已加载会话先释放已捕获的 `AgentHandle` 再立即删除；仅未捕获句柄的旧 Agent 回退为待删（归档并在下次 DSH 启动时完成删除） | `session_id`、`confirm: true` → `deleted`（或回退时 `pending: true, archived`） |
+| `delete` | **物理删除**一个会话（日志、投影缓存、Workspace 成员、归档/置顶记录）；必须显式 `confirm: true`；已加载且捕获到释放能力（Agent 的 `AgentHandle`，或 Agent 已不存在时的 Session Store 卸载 disposer）的会话先释放再立即删除；加载早于本插件代、未捕获释放能力时回退为待删（归档并在下次 DSH 启动时完成删除）；Agent 创建中则拒绝并提示稍后重试 | `session_id`、`confirm: true` → `deleted`（或回退时 `pending: true, archived, pending_reason`） |
 
 ### 并行编排
 
@@ -68,9 +68,9 @@ Host 半边注册一个模型可见工具 `byplay`，只操作**普通用户可�
 
 ## 安装与兼容性
 
-- 从 npm 安装：在 DSH 侧栏打开 **插件 → 添加插件**，输入 `dsh-byplay`（或指定版本 `dsh-byplay@0.5.0`）并确认来源；也可以执行 `dsh plugin --profile <profile> add dsh-byplay`，或由智能体调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-byplay@0.5.0`。
+- 从 npm 安装：在 DSH 侧栏打开 **插件 → 添加插件**，输入 `dsh-byplay`（或指定版本 `dsh-byplay@0.5.1`）并确认来源；也可以执行 `dsh plugin --profile <profile> add dsh-byplay`，或由智能体调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-byplay@0.5.1`。
 - 在「发现」页浏览安装：打开 **插件 → 实验性插件 → 自定义插件索引**，在 **发现 → 添加索引源** 中填入 `https://cdn.jsdelivr.net/gh/fengyang86/dsh-byplay@main/index.json`（或 Git 索引源 `git+https://github.com/fengyang86/dsh-byplay.git`），然后搜索 **侧聊 / Byplay / `dsh-byplay`**。
 - 需要 DSH `^0.3.0-rc.2`；已在桌面端 `0.3.0-rc.2` 实际验证。
 - Host 半边无三方运行时依赖（仅 Node 内置模块），Client 半边使用受支持的 `dsh.client` 模块与公共 Slot/Factory/Controller/Resources API；删除用的浏览器通道走 DSH 已认证的 `connection.fetch.register`。
 - 本地目录通过 `plugin_manager install_bundle` 安装后是链接，修改源码后调用 `plugin_manager set_plugin`（精确 entry id）触发重载。
-- 回归测试：`node --test test/*.test.mjs`（覆盖注册、右栏资源 `conversation` facet、`list_presets`、创建时只继承模型与显式预设、侧栏 fork/转正的当前配置快照、消息投递与拒绝路径、promote、启动时软清理、物理删除（冷会话立即删 / 已捕获 handle 的已加载会话立即删 / 未捕获 handle 时回退待重启删）。
+- 回归测试：`node --test test/*.test.mjs`（覆盖注册、右栏资源 `conversation` facet、`list_presets`、创建时只继承模型与显式预设、侧栏 fork/转正的当前配置快照、消息投递与拒绝路径、promote、启动时软清理、物理删除（冷会话立即删 / 已捕获 handle 的 Agent 立即删 / Agent 已不存在但 Session 仍加载时经 Store disposer 立即删 / Agent 创建中拒绝 / 未捕获释放能力时回退待重启删））。

@@ -1,6 +1,6 @@
 {
   "name": "dsh-byplay",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Byplay (侧聊): temporary side conversations in the right sidebar with full live history, promote-to-regular-Session and permanent delete, plus the `byplay` agent tool for creating, branching, messaging, promoting, deleting and waiting on ordinary DSH sessions.",
   "author": "fengyang86",
   "license": "MIT",

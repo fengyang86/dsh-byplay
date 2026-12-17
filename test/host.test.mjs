@@ -8,6 +8,19 @@ import { apply, installAgentHandleCapture, startupSettled } from '../index.js'
 function harness(options = {}) {
   const ops = []
   const sessions = new Map()
+  // The real SessionStore API used by the plugin: get/list plus enter(), whose
+  // returned closure is the only public way to detach a loaded Session.
+  sessions.list = () => [...sessions.values()]
+  sessions.enter = (session) => {
+    if (sessions.has(session.id)) throw new Error(`session "${session.id}" already exists`)
+    sessions.set(session.id, session)
+    let live = true
+    return () => {
+      if (!live) return
+      live = false
+      if (sessions.get(session.id) === session) sessions.delete(session.id)
+    }
+  }
   const agents = new Map()
   let seq = 1
   const home = options.home ?? fs.mkdtempSync(path.join(os.tmpdir(), 'byp-test-'))
@@ -125,7 +138,7 @@ function harness(options = {}) {
   }
   const ctx = {
     tools: { register(definition) { tool = definition } },
-    sessions: { get: id => sessions.get(id) },
+    sessions,
     agents: { get: id => agents.get(id) },
     sessionController,
     workspaceRegistry,
@@ -487,6 +500,7 @@ test('deleting a loaded Session archives it now and removes its files on the nex
   assert.equal(result.deleted, false)
   assert.equal(result.pending, true)
   assert.equal(result.archived, true)
+  assert.equal(result.pending_reason, 'agent-handle-not-captured')
   assert.equal(h.archived.includes('live-1'), true)
   assert.equal(fs.existsSync(files.logFile), true)
   const stateFile = path.join(home, 'storages', 'dsh-byplay.json')
@@ -501,6 +515,78 @@ test('deleting a loaded Session archives it now and removes its files on the nex
   assert.equal(fs.existsSync(files.cacheFile), false)
   assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')).pendingDelete, [])
   assert.ok(next.events.some(event => event.name === 'api-session/removed' && event.args[0] === 'live-1'))
+})
+
+test('an idle loaded Session whose Agent is already gone is detached and physically deleted immediately', async () => {
+  const h = harness()
+  const files = makeArtifacts(h.home, 'orphan-1')
+  const session = { id: 'orphan-1', header: { cwd: 'D:\\work' }, seq: 1, async readEvents() { return [] } }
+  // Enter after apply so the plugin captured the store's detach capability;
+  // no Agent exists for this Session.
+  const detach = h.sessions.enter(session)
+  assert.equal(h.sessions.get('orphan-1'), session)
+  assert.equal(h.agents.get('orphan-1'), undefined)
+  h.listed.push({ sessionId: 'orphan-1', origin: undefined, running: false, updatedAt: 1 })
+  h.extra.sessionPersistence = { stat: async () => ({ location: { kind: 'jsonl', path: files.logFile } }) }
+
+  const result = await h.call({ action: 'delete', session_id: 'orphan-1', confirm: true })
+  assert.equal(result.deleted, true)
+  assert.equal(result.pending, false)
+  assert.equal(result.released_live_session, true)
+  assert.equal('released_live_agent' in result, false)
+  assert.equal(h.sessions.get('orphan-1'), undefined)
+  assert.equal(fs.existsSync(files.logDir), false)
+  assert.equal(fs.existsSync(files.cacheFile), false)
+  assert.equal(fs.existsSync(path.join(h.home, 'storages', 'dsh-byplay.json')), false)
+  assert.ok(h.events.some(event => event.name === 'api-session/removed' && event.args[0] === 'orphan-1'))
+  detach()
+})
+
+test('an idle loaded Session entered before this plugin generation falls back to pending deletion', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'byp-orphan-test-'))
+  const h = harness({ home })
+  const files = makeArtifacts(home, 'orphan-cold-1')
+  const session = { id: 'orphan-cold-1', header: { cwd: 'D:\\work' }, seq: 1, async readEvents() { return [] } }
+  // Bypass enter(): simulate a Session that was already live before the
+  // plugin generation started, so its detach disposer was never captured.
+  h.sessions.set('orphan-cold-1', session)
+  h.listed.push({ sessionId: 'orphan-cold-1', origin: undefined, running: false, updatedAt: 1 })
+  h.extra.sessionPersistence = { stat: async () => ({ location: { kind: 'jsonl', path: files.logFile } }) }
+
+  const result = await h.call({ action: 'delete', session_id: 'orphan-cold-1', confirm: true })
+  assert.equal(result.deleted, false)
+  assert.equal(result.pending, true)
+  assert.equal(result.archived, true)
+  assert.equal(result.pending_reason, 'session-detach-not-captured')
+  assert.equal(h.sessions.get('orphan-cold-1'), session)
+  assert.equal(fs.existsSync(files.logFile), true)
+  const stateFile = path.join(home, 'storages', 'dsh-byplay.json')
+  assert.deepEqual(JSON.parse(fs.readFileSync(stateFile, 'utf8')).pendingDelete, ['orphan-cold-1'])
+})
+
+test('delete refuses a Session whose Agent creation is still in flight', async () => {
+  const h = harness()
+  const files = makeArtifacts(h.home, 'starting-1')
+  h.listed.push({ sessionId: 'starting-1', origin: undefined, running: false, updatedAt: 1 })
+  h.extra.sessionPersistence = { stat: async () => ({ location: { kind: 'jsonl', path: files.logFile } }) }
+  let finish
+  h.ctx.agents.create = () => new Promise(resolve => { finish = resolve })
+  const restore = installAgentHandleCapture(h.ctx)
+  const creating = h.ctx.agents.create({ sessionId: 'starting-1' })
+  const session = { id: 'starting-1', header: { cwd: 'D:\\work' }, seq: 1, async readEvents() { return [] } }
+  // The Session is announced while setup of its Agent is still awaiting.
+  const detach = h.sessions.enter(session)
+
+  await assert.rejects(
+    () => h.call({ action: 'delete', session_id: 'starting-1', confirm: true }),
+    /is still starting; wait for its Agent to finish loading/,
+  )
+  assert.equal(fs.existsSync(files.logDir), true)
+  assert.equal(h.sessions.get('starting-1'), session)
+  finish({ agent: { id: 'starting-1' } })
+  await creating
+  restore()
+  detach()
 })
 
 test('delete refuses a running Session and subagent Sessions', async () => {

@@ -75,13 +75,52 @@ function contextRoot(ctx) {
 // in a process-wide map shared across plugin reloads. The wrapper is a pure
 // pass-through around the original method.
 const AGENT_HANDLES = Symbol.for('dsh-byplay.agent-handles')
+const AGENT_CREATIONS = Symbol.for('dsh-byplay.agent-creations')
 const HANDLE_WRAPPER = Symbol.for('dsh-byplay.agent-handle-wrapper')
+const SESSION_DETACHES = Symbol.for('dsh-byplay.session-detaches')
+const SESSION_ENTER_WRAPPER = Symbol.for('dsh-byplay.session-enter-wrapper')
 
 function agentHandleStore() {
   let store = globalThis[AGENT_HANDLES]
   if (!(store instanceof Map)) {
     store = new Map()
     globalThis[AGENT_HANDLES] = store
+  }
+  return store
+}
+
+/** Count Agent creations in flight per Session so deletion never detaches one mid-start. */
+function agentCreationStore() {
+  let store = globalThis[AGENT_CREATIONS]
+  if (!(store instanceof Map)) {
+    store = new Map()
+    globalThis[AGENT_CREATIONS] = store
+  }
+  return store
+}
+
+function beginAgentCreation(id) {
+  const store = agentCreationStore()
+  store.set(id, (store.get(id) ?? 0) + 1)
+}
+
+function endAgentCreation(id) {
+  const store = agentCreationStore()
+  const remaining = (store.get(id) ?? 0) - 1
+  if (remaining > 0) store.set(id, remaining)
+  else store.delete(id)
+}
+
+function agentCreationInFlight(id) {
+  return (agentCreationStore().get(id) ?? 0) > 0
+}
+
+/** SessionStore detach disposers captured from `sessions.enter`, keyed by Session id. */
+function sessionDetachStore() {
+  let store = globalThis[SESSION_DETACHES]
+  if (!(store instanceof Map)) {
+    store = new Map()
+    globalThis[SESSION_DETACHES] = store
   }
   return store
 }
@@ -118,15 +157,27 @@ export function installAgentHandleCapture(ctx) {
     if (typeof current !== 'function' || current[HANDLE_WRAPPER] === true) continue
     const original = current
     const wrapper = async function (...args) {
-      const handle = await original.apply(this, args)
+      let creatingId
       try {
-        if (handle?.agent?.id !== undefined && typeof handle.dispose === 'function') {
-          store.set(handle.agent.id, handle)
+        const request = args[0]
+        if (method === 'resume') creatingId = request?.resumeSessionId
+        else if (method === 'create') creatingId = request?.sessionId
+        else if (method === 'createFromData') creatingId = request?.header?.id
+      } catch { /* tracking is optional */ }
+      if (typeof creatingId === 'string' && creatingId !== '') beginAgentCreation(creatingId)
+      try {
+        const handle = await original.apply(this, args)
+        try {
+          if (handle?.agent?.id !== undefined && typeof handle.dispose === 'function') {
+            store.set(handle.agent.id, handle)
+          }
+        } catch {
+          // Never break Agent creation because handle bookkeeping failed.
         }
-      } catch {
-        // Never break Agent creation because handle bookkeeping failed.
+        return handle
+      } finally {
+        if (typeof creatingId === 'string' && creatingId !== '') endAgentCreation(creatingId)
       }
-      return handle
     }
     Object.defineProperty(wrapper, HANDLE_WRAPPER, { value: true })
     try {
@@ -151,6 +202,77 @@ export function installAgentHandleCapture(ctx) {
   }
   return () => {
     for (const restore of restores.reverse()) restore()
+  }
+}
+
+/**
+ * Capture the detach disposer returned by `sessions.enter`. The Agent loop
+ * owns that closure privately; retaining it lets deletion unload a Session
+ * whose Agent is already gone through the store's own public capability
+ * instead of mutating the store's internal map. Returns a disposer that
+ * restores the wrapped method. Exported for tests.
+ */
+export function installSessionDetachCapture(ctx) {
+  let raw
+  try {
+    raw = ctx?.sessions
+  } catch {
+    return () => {}
+  }
+  if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) return () => {}
+  try {
+    raw = raw[Symbol.for('cordis.original')] ?? raw
+  } catch {
+    // Keep the service proxy when the runtime has no unwrapping symbol.
+  }
+  let current
+  let own
+  try {
+    current = raw.enter
+    own = Object.getOwnPropertyDescriptor(raw, 'enter')
+  } catch {
+    return () => {}
+  }
+  if (typeof current !== 'function' || current[SESSION_ENTER_WRAPPER] === true) return () => {}
+  const original = current
+  const store = sessionDetachStore()
+  const wrapper = function (session) {
+    const detach = original.call(this, session)
+    let id
+    try {
+      id = session?.id
+    } catch { /* bookkeeping is optional */ }
+    if (typeof detach !== 'function' || id === undefined) return detach
+    const release = () => {
+      if (store.get(id) === release) store.delete(id)
+      detach()
+    }
+    try {
+      store.set(id, release)
+    } catch {
+      return detach
+    }
+    return release
+  }
+  Object.defineProperty(wrapper, SESSION_ENTER_WRAPPER, { value: true })
+  try {
+    Object.defineProperty(raw, 'enter', {
+      value: wrapper,
+      writable: true,
+      configurable: true,
+      enumerable: own?.enumerable ?? false,
+    })
+  } catch {
+    return () => {}
+  }
+  return () => {
+    try {
+      if (raw.enter !== wrapper) return
+      if (own === undefined) delete raw.enter
+      else Object.defineProperty(raw, 'enter', own)
+    } catch {
+      // Best-effort restoration.
+    }
   }
 }
 
@@ -643,6 +765,7 @@ export function apply(ctx) {
 
   ctx.effect(() => () => { tasks.clear() }, 'byplay: task baselines')
   ctx.effect(() => installAgentHandleCapture(ctx), 'byplay: agent handle capture')
+  ctx.effect(() => installSessionDetachCapture(ctx), 'byplay: session detach capture')
 
   //#region temporary side conversations and physical deletion
 
@@ -799,14 +922,31 @@ export function apply(ctx) {
   }
 
   /**
+   * Unload a Session that is still attached to the store while its Agent is
+   * already gone, using the detach disposer captured when it entered.
+   * Returns whether the exact Session left the store.
+   */
+  function releaseLoadedSession(id) {
+    const session = ctx.sessions.get(id)
+    if (session === undefined) return false
+    const release = sessionDetachStore().get(id)
+    if (typeof release !== 'function') return false
+    release()
+    return ctx.sessions.get(id) !== session
+  }
+
+  /**
    * Permanently delete one Session.
    * - A cold Session is removed immediately.
-   * - A live Session whose AgentHandle was captured when its Agent was created
+   * - A loaded Agent whose AgentHandle was captured when its Agent was created
    *   is released first (handle.dispose stops the loop, detaches the Session
    *   and closes its write handle) and then removed immediately.
-   * - If the live Agent predates this plugin generation (so no handle was
-   *   captured), the Session is archived and recorded as pending deletion,
-   *   completed on the next Host start.
+   * - A loaded Session whose Agent is already gone is detached through the
+   *   SessionStore disposer captured from `sessions.enter`, then removed
+   *   immediately.
+   * - If the loaded Agent or Session predates this plugin generation (so its
+   *   release capability was never captured), the Session is archived and
+   *   recorded as pending deletion, completed on the next Host start.
    */
   async function deleteSessionById(id) {
     if (id === undefined || typeof id !== 'string' || id.trim() === '') {
@@ -821,28 +961,52 @@ export function apply(ctx) {
     if (agent !== undefined && agent.status !== 'idle') {
       throw new Error(`session "${id}" is running; stop its current turn before deleting it`)
     }
-    const live = agent !== undefined || ctx.sessions.get(id) !== undefined
-    if (live) {
-      let released = false
-      try {
-        released = await releaseLiveAgent(id)
-      } catch (error) {
-        throw new Error(`could not release the live Session "${id}" for deletion: ${errorText(error)}`)
+    if (agent === undefined && ctx.sessions.get(id) !== undefined && agentCreationInFlight(id)) {
+      throw new Error(`session "${id}" is still starting; wait for its Agent to finish loading before deleting it`)
+    }
+    const loaded = agent !== undefined || ctx.sessions.get(id) !== undefined
+    if (loaded) {
+      let releasedAgent = false
+      if (agent !== undefined) {
+        try {
+          releasedAgent = await releaseLiveAgent(id)
+        } catch (error) {
+          throw new Error(`could not release the live Session "${id}" for deletion: ${errorText(error)}`)
+        }
+      }
+      let releasedSession = false
+      if (ctx.agents.get(id) === undefined && ctx.sessions.get(id) !== undefined
+        && !agentCreationInFlight(id)) {
+        try {
+          releasedSession = releaseLoadedSession(id)
+        } catch (error) {
+          throw new Error(`could not unload the loaded Session "${id}" for deletion: ${errorText(error)}`)
+        }
       }
       const stillLive = ctx.sessions.get(id) !== undefined || ctx.agents.get(id) !== undefined
         || (typeof ctx.sessions.list === 'function' && ctx.sessions.list().some(session => session.id === id))
-      if (released && !stillLive) {
+      if ((releasedAgent || releasedSession) && !stillLive) {
         const removed = await physicalDeleteNow(id)
         tasks.delete(id)
         await clearPendingDelete(id)
         return {
           deleted: true,
           pending: false,
-          released_live_agent: true,
+          ...(releasedAgent ? { released_live_agent: true } : {}),
+          ...(releasedSession ? { released_live_session: true } : {}),
           ...removed,
-          note: 'The live Agent was released, and the Session log, projection cache and workspace membership were permanently removed.',
+          note: 'The loaded Session was released, and the Session log, projection cache and workspace membership were permanently removed.',
         }
       }
+      const sessionStillListed = typeof ctx.sessions.list === 'function'
+        && ctx.sessions.list().some(session => session.id === id)
+      const pendingReason = releasedAgent || releasedSession
+        ? 'release-incomplete'
+        : ctx.agents.get(id) !== undefined
+          ? 'agent-handle-not-captured'
+          : (ctx.sessions.get(id) !== undefined || sessionStillListed)
+            ? 'session-detach-not-captured'
+            : 'session-still-live'
       await markPendingDelete(id)
       let archived = false
       try {
@@ -857,9 +1021,10 @@ export function apply(ctx) {
         deleted: false,
         pending: true,
         archived,
+        pending_reason: pendingReason,
         note: archived
-          ? 'This Session is loaded in the current DSH process. It was archived now; its stored data will be permanently removed the next time DSH starts.'
-          : 'This Session is loaded in the current DSH process. Its stored data will be permanently removed the next time DSH starts.',
+          ? 'This Session is loaded in the current DSH process and could not be released now. It was archived; its stored data will be permanently removed the next time DSH starts.'
+          : 'This Session is loaded in the current DSH process and could not be released now. Its stored data will be permanently removed the next time DSH starts.',
       }
     }
     const removed = await physicalDeleteNow(id)
@@ -1328,7 +1493,7 @@ export function apply(ctx) {
         action: {
           type: 'string',
           enum: ACTIONS,
-          description: 'create: new independent listed session (optional initial prompt); preset and permission are explicit user-chosen values, model selection is inherited from the caller. fork: branch a session, by default into the right sidebar as a temporary origin=side conversation; inherits the source Session current agent preset, model and permission preset. send: deliver a message to an existing ordinary session. list: discover ordinary sessions. list_presets: list the agent presets and permission presets selectable for create, so the agent can let the user choose. status: inspect current state and latest answer. wait: wait until tracked tasks settle or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation) and keep its current settings. delete: permanently delete a Session (requires confirm: true; a live Session with a captured AgentHandle is released and removed immediately, otherwise it is archived now and physically removed on the next DSH start).',
+          description: 'create: new independent listed session (optional initial prompt); preset and permission are explicit user-chosen values, model selection is inherited from the caller. fork: branch a session, by default into the right sidebar as a temporary origin=side conversation; inherits the source Session current agent preset, model and permission preset. send: deliver a message to an existing ordinary session. list: discover ordinary sessions. list_presets: list the agent presets and permission presets selectable for create, so the agent can let the user choose. status: inspect current state and latest answer. wait: wait until tracked tasks settle or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation) and keep its current settings. delete: permanently delete a Session (requires confirm: true; an Agent loaded after this plugin generation with a captured AgentHandle, or a loaded Session whose Agent is already gone with a captured SessionStore detach capability, is released and removed immediately; a Session or Agent loaded before this plugin generation is archived now and physically removed on the next DSH start, with pending_reason explaining why).',
         },
         session_id: {
           type: 'string',
