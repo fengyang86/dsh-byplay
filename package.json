@@ -1,8 +1,25 @@
 {
   "name": "dsh-byplay",
   "version": "0.4.0",
-  "private": true,
   "description": "Byplay (侧聊): temporary side conversations in the right sidebar with full live history, promote-to-regular-Session and permanent delete, plus the `byplay` agent tool for creating, branching, messaging, promoting, deleting and waiting on ordinary DSH sessions.",
+  "author": "fengyang86",
+  "license": "MIT",
+  "homepage": "https://github.com/fengyang86/dsh-byplay#readme",
+  "bugs": {
+    "url": "https://github.com/fengyang86/dsh-byplay/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fengyang86/dsh-byplay.git"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "dsh",
+    "byplay",
+    "sidebar",
+    "sessions"
+  ],
   "icon": "./icon.svg",
   "type": "module",
   "exports": {
@@ -41,5 +58,8 @@
   "engines": {
     "dsh": "^0.3.0-rc.2"
   },
-  "license": "MIT"
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
 }

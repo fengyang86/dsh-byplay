@@ -62,6 +62,7 @@ Host 半边注册一个模型可见工具 `byplay`，只操作**普通用户可�
 
 ## 安装与兼容性
 
+- 从 npm 安装：在 DSH 侧栏打开 **插件 → 添加插件**，输入 `dsh-byplay`（或指定版本 `dsh-byplay@0.4.0`）并确认来源；也可以执行 `dsh plugin --profile <profile> add dsh-byplay`，或由智能体调用 `plugin_manager` 的 `install_bundle`，`target` 填 `dsh-byplay@0.4.0`。
 - 需要 DSH `^0.3.0-rc.2`；已在桌面端 `0.3.0-rc.2` 实际验证。
 - Host 半边无三方运行时依赖（仅 Node 内置模块），Client 半边使用受支持的 `dsh.client` 模块与公共 Slot/Factory/Controller/Resources API；删除用的浏览器通道走 DSH 已认证的 `connection.fetch.register`。
 - 本地目录通过 `plugin_manager install_bundle` 安装后是链接，修改源码后调用 `plugin_manager set_plugin`（精确 entry id）触发重载。
