@@ -1,0 +1,6 @@
+# dsh-byplay bundle patch.
+# The Host row carries the package into the Loader so dsh.client can mount the
+# browser half. The Host half also registers the model-facing session tools.
+- insert:
+    - id: dsh-byplay
+      name: dsh-byplay

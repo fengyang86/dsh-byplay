@@ -1,0 +1,11 @@
+# Local-only sensitive material: personal paths, machine-specific reference
+# docs, ASAR inspection scripts and output dumps. Never publish this folder.
+/_private/
+
+# Dependencies, build and editor artifacts
+node_modules/
+coverage/
+*.log
+*.tgz
+.DS_Store
+Thumbs.db

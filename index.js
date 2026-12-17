@@ -1,0 +1,1184 @@
+/**
+ * Host half of dsh-byplay.
+ *
+ * Exposes one model-facing orchestration tool for ordinary, visible DSH
+ * Sessions. It never implements subagent delegation: subagents and workflows
+ * remain owned by DSH's shipped tools. Every create/fork/message goes through
+ * the official Session controller, so native workspace membership, titles,
+ * permissions, approvals, persistence and access checks still apply.
+ */
+
+import { randomUUID } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+// This package may be installed by local link outside the profile's
+// node_modules, so the Host half stays dependency-free and registers a plain
+// ToolDefinition object through ctx.tools. No DSH package is imported here.
+
+/** Mirrors the shape of DSH's invalid-arguments failure without importing dsh-tools. */
+class ToolArgsError extends Error {
+  constructor(violations) {
+    super(Array.isArray(violations) ? violations.join('; ') : String(violations))
+    this.name = 'ToolArgsError'
+  }
+}
+
+class ToolContextUnavailableError extends Error {
+  constructor(message) {
+    super(message)
+    this.name = 'ToolContextUnavailableError'
+  }
+}
+
+export const name = 'dsh-byplay'
+
+export const inject = ['tools', 'sessions', 'agents', 'sessionController', 'workspaceRegistry']
+
+const ACTIONS = ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete']
+const MAX_IDS = 12
+const DEFAULT_LIST_LIMIT = 20
+const MAX_LIST_LIMIT = 50
+const DEFAULT_WAIT_MS = 60_000
+const MAX_WAIT_MS = 300_000
+const MAX_ANSWER_CHARS = 4_000
+
+// Startup work runs at most once per Host process generation. The registry is
+// keyed by the Cordis root context on globalThis so an HMR reload of this
+// plugin in the same Host process does not archive side conversations created
+// during that generation.
+const ROOT_CONTEXT = Symbol.for('cordis.root')
+const STARTUP_REGISTRY = Symbol.for('dsh-byplay.startups')
+
+function startupRegistry() {
+  let registry = globalThis[STARTUP_REGISTRY]
+  if (!(registry instanceof WeakMap)) {
+    registry = new WeakMap()
+    globalThis[STARTUP_REGISTRY] = registry
+  }
+  return registry
+}
+
+function contextRoot(ctx) {
+  try {
+    return ctx?.[ROOT_CONTEXT] ?? ctx
+  } catch {
+    return ctx
+  }
+}
+
+// DSH's Session controller receives an AgentHandle from ctx.agents.create /
+// resume / createFromData but keeps only its `.agent`, dropping the disposal
+// capability. To make physical deletion of a live Session immediate, wrap
+// those methods on the AgentRegistry service instance and retain each handle
+// in a process-wide map shared across plugin reloads. The wrapper is a pure
+// pass-through around the original method.
+const AGENT_HANDLES = Symbol.for('dsh-byplay.agent-handles')
+const HANDLE_WRAPPER = Symbol.for('dsh-byplay.agent-handle-wrapper')
+
+function agentHandleStore() {
+  let store = globalThis[AGENT_HANDLES]
+  if (!(store instanceof Map)) {
+    store = new Map()
+    globalThis[AGENT_HANDLES] = store
+  }
+  return store
+}
+
+/**
+ * Keep the AgentHandle returned by DSH's AgentRegistry.create / resume /
+ * createFromData. Returns a disposer that restores the wrapped methods.
+ * Exported for tests; the plugin installs it as an effect during apply.
+ */
+export function installAgentHandleCapture(ctx) {
+  let raw
+  try {
+    raw = ctx?.agents
+  } catch {
+    return () => {}
+  }
+  if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) return () => {}
+  try {
+    raw = raw[Symbol.for('cordis.original')] ?? raw
+  } catch {
+    // Keep the service proxy when the runtime has no unwrapping symbol.
+  }
+  const store = agentHandleStore()
+  const restores = []
+  for (const method of ['create', 'resume', 'createFromData']) {
+    let current
+    let own
+    try {
+      current = raw[method]
+      own = Object.getOwnPropertyDescriptor(raw, method)
+    } catch {
+      continue
+    }
+    if (typeof current !== 'function' || current[HANDLE_WRAPPER] === true) continue
+    const original = current
+    const wrapper = async function (...args) {
+      const handle = await original.apply(this, args)
+      try {
+        if (handle?.agent?.id !== undefined && typeof handle.dispose === 'function') {
+          store.set(handle.agent.id, handle)
+        }
+      } catch {
+        // Never break Agent creation because handle bookkeeping failed.
+      }
+      return handle
+    }
+    Object.defineProperty(wrapper, HANDLE_WRAPPER, { value: true })
+    try {
+      Object.defineProperty(raw, method, {
+        value: wrapper,
+        writable: true,
+        configurable: true,
+        enumerable: own?.enumerable ?? false,
+      })
+    } catch {
+      continue
+    }
+    restores.push(() => {
+      try {
+        if (raw[method] !== wrapper) return
+        if (own === undefined) delete raw[method]
+        else Object.defineProperty(raw, method, own)
+      } catch {
+        // Best-effort restoration.
+      }
+    })
+  }
+  return () => {
+    for (const restore of restores.reverse()) restore()
+  }
+}
+
+/** Locate the DSH home the same way the rest of the Host does. */
+function dshHomePath() {
+  const configured = process.env.DSH_HOME
+  if (typeof configured === 'string' && configured.trim() !== '') return configured
+  return path.join(os.homedir(), '.dsh')
+}
+
+/** Plugin-owned durable state (currently the pending physical-deletion set). */
+function byplayStateFile(home) {
+  return path.join(home, 'storages', 'dsh-byplay.json')
+}
+
+async function readPendingDeletes(file) {
+  try {
+    const raw = await fs.readFile(file, 'utf8')
+    const parsed = JSON.parse(raw.charCodeAt(0) === 0xFEFF ? raw.slice(1) : raw)
+    const list = Array.isArray(parsed?.pendingDelete) ? parsed.pendingDelete : []
+    return [...new Set(list.filter(item => typeof item === 'string' && item.trim() !== ''))]
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      // Corrupt state must not block Host startup; the caller logs the id it
+      // could not finish, if any. A lost pending list only leaves files on disk.
+    }
+    return []
+  }
+}
+
+async function writePendingDeletes(file, ids) {
+  await fs.mkdir(path.dirname(file), { recursive: true })
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  const value = { version: 1, pendingDelete: [...new Set(ids)] }
+  await fs.writeFile(temporary, JSON.stringify(value, null, 2), 'utf8')
+  await fs.rename(temporary, file)
+}
+
+/**
+ * Resolve once the current Host generation's startup sweep has settled.
+ * Useful for tests; not part of the model-facing surface.
+ */
+export function startupSettled(ctx) {
+  return startupRegistry().get(contextRoot(ctx))?.promise ?? Promise.resolve()
+}
+
+const TEXT_OUTPUT = {
+  schema: { type: 'string' },
+  render: (_args, value) => [{ type: 'text', text: value }],
+}
+
+function errorText(error) {
+  return error instanceof Error && error.message !== '' ? error.message : String(error)
+}
+
+function requireCaller(exec) {
+  const caller = exec.agent
+  if (caller === undefined) {
+    throw new ToolContextUnavailableError('byplay requires a calling agent')
+  }
+  if (caller.session?.header?.origin === 'subagent') {
+    throw new ToolContextUnavailableError(
+      'byplay manages ordinary user-facing sessions; inside a subagent keep using the shipped subagent tools',
+    )
+  }
+  return caller
+}
+
+/** Stop waiting on shared work at cancellation; the operation keeps its own owner. */
+async function untilAborted(operation, signal) {
+  if (signal === undefined) return operation
+  signal.throwIfAborted()
+  const aborted = Promise.withResolvers()
+  const onAbort = () => { aborted.reject(signal.reason ?? new Error('aborted')) }
+  signal.addEventListener('abort', onAbort, { once: true })
+  try {
+    return await Promise.race([operation, aborted.promise])
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
+function sleep(ms, signal) {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    function onAbort() {
+      clearTimeout(timer)
+      reject(signal.reason ?? new Error('aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function cleanText(value, field) {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new ToolArgsError([`${field} must contain non-whitespace text`])
+  }
+  return value.trim()
+}
+
+function cleanOptionalText(value, field) {
+  if (value === undefined) return undefined
+  return cleanText(value, field)
+}
+
+function cleanId(value, field) {
+  if (typeof value !== 'string') throw new ToolArgsError([`${field} must be a session id string`])
+  const id = value.trim()
+  if (id === '' || id.length > 200) throw new ToolArgsError([`${field} must be a nonblank session id of at most 200 characters`])
+  return id
+}
+
+function readIds(value, field, fallback) {
+  if (value === undefined) return fallback === undefined ? [] : [fallback]
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new ToolArgsError([`${field} must contain at least one session id when supplied`])
+  }
+  if (value.length > MAX_IDS) {
+    throw new ToolArgsError([`${field} accepts at most ${MAX_IDS} session ids`])
+  }
+  const ids = []
+  for (const item of value) {
+    const id = cleanId(item, field)
+    if (!ids.includes(id)) ids.push(id)
+  }
+  return ids
+}
+
+function assertNotArchived(ctx, id) {
+  if (ctx.workspaceRegistry.archivedSessionIds.includes(id)) {
+    throw new Error(`session "${id}" is archived; it cannot receive work from byplay`)
+  }
+}
+
+async function resolveOrdinaryAgent(ctx, id, signal) {
+  const found = await untilAborted(ctx.sessionController.resolveAgent(id), signal)
+  if ('error' in found) {
+    const error = found.error
+    if (error.code === 'session/agent-busy') {
+      throw new Error(`session "${id}" is not an ordinary Session available to byplay (${error.message})`)
+    }
+    throw new Error(`session "${id}" is unavailable (${error.code}): ${error.message}`)
+  }
+  return found.agent
+}
+
+function deepFreeze(value) {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const child of Object.values(value)) deepFreeze(child)
+  }
+  return value
+}
+
+/**
+ * Detached, identified, deeply frozen user message equivalent to the shipped
+ * createUserMessage helper. The shipped agent-message source records who sent
+ * the relay; the model never supplies the sender identity.
+ */
+function relayMessage(callerId, text) {
+  return deepFreeze(structuredClone({
+    id: randomUUID(),
+    role: 'user',
+    content: [
+      { type: 'text', text: `Session ${callerId} sent a message: ` },
+      { type: 'text', text },
+    ],
+    source: { kind: 'agent-message', form: 'relay', senderSessionId: callerId },
+  }))
+}
+
+async function readSessionEvents(ctx, id) {
+  const live = ctx.sessions.get(id)
+  if (live !== undefined) return await live.readEvents()
+  const persistence = ctx.get('sessionPersistence')
+  if (persistence === undefined || typeof persistence.open !== 'function') {
+    throw new Error('session history is unavailable: no session persistence backend is mounted')
+  }
+  const handle = await persistence.open(id, 'read')
+  try {
+    const { events } = await handle.read()
+    return events
+  } finally {
+    try { await handle.close() } catch { /* read handle cleanup is best effort */ }
+  }
+}
+
+function textFromAssistantData(data) {
+  if (data === null || typeof data !== 'object') return ''
+  const blocks = Array.isArray(data.content)
+    ? data.content
+    : Array.isArray(data.message?.content) ? data.message.content : undefined
+  if (!Array.isArray(blocks)) return ''
+  return blocks
+    .filter(block => block !== null && typeof block === 'object'
+      && (block.type === 'text' || block.kind === 'text')
+      && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
+}
+
+function titleOf(ctx, session) {
+  if (session === undefined) return undefined
+  try {
+    const title = ctx.get('sessionProjections')?.getProjections?.(session)?.values?.title
+    return typeof title === 'string' && title !== '' ? title : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Read bounded, live status for one Session. Completion of a task dispatched
+ * by this tool is checked against a turn/end committed after the dispatch's
+ * baseline sequence; for a task from an earlier Host generation the last
+ * relay agent-message in the log is used instead.
+ */
+async function inspectSession(ctx, id, tasks) {
+  let events
+  try {
+    events = await readSessionEvents(ctx, id)
+  } catch (error) {
+    return { session_id: id, exists: false, error: errorText(error), complete: false }
+  }
+  const liveSession = ctx.sessions.get(id)
+  const agent = ctx.agents.get(id)
+  const running = agent !== undefined && agent.status !== 'idle'
+  let lastTurnEndSeq = -1
+  let lastAgentMessageSeq = -1
+  let lastAssistantText
+  let lastAssistantSeq = -1
+  for (const event of events) {
+    if (event.type === 'turn/end') {
+      lastTurnEndSeq = event.seq
+    } else if (event.type === 'user/message'
+      && event.data?.source?.kind === 'agent-message'
+      && event.data.source.form === 'relay') {
+      lastAgentMessageSeq = event.seq
+    } else if (event.type === 'assistant/message') {
+      const text = textFromAssistantData(event.data)
+      if (text !== '') {
+        lastAssistantText = text
+        lastAssistantSeq = event.seq
+      }
+    }
+  }
+  const tracked = tasks.get(id)
+  let taskDone = null
+  if (tracked !== undefined) taskDone = lastTurnEndSeq > tracked.baselineSeq
+  else if (lastAgentMessageSeq >= 0) taskDone = lastTurnEndSeq > lastAgentMessageSeq
+  const complete = !running && (tracked !== undefined
+    ? taskDone === true
+    : lastAgentMessageSeq < 0 || taskDone === true)
+  const result = {
+    session_id: id,
+    exists: true,
+    running,
+    origin: liveSession?.header.origin ?? 'ordinary',
+    archived: ctx.workspaceRegistry.archivedSessionIds.includes(id),
+    task_done: taskDone,
+    complete,
+  }
+  const title = titleOf(ctx, liveSession)
+  if (title !== undefined) result.title = title
+  if (lastAssistantText !== undefined) {
+    const truncated = lastAssistantText.length > MAX_ANSWER_CHARS
+    result.last_assistant_text = truncated ? lastAssistantText.slice(0, MAX_ANSWER_CHARS) : lastAssistantText
+    result.last_assistant_seq = lastAssistantSeq
+    if (truncated) result.truncated = true
+  }
+  if (liveSession !== undefined) {
+    const header = liveSession.header
+    if (typeof header.cwd === 'string') result.cwd = header.cwd
+  }
+  return result
+}
+
+export function apply(ctx) {
+  const applyStartedAt = Date.now()
+  // Pin the DSH home for this plugin generation: the state file, projection
+  // checkpoints and shipped JSONL session logs all live below it.
+  const homeDir = dshHomePath()
+  const stateFile = byplayStateFile(homeDir)
+  /** Sessions that received work from this Host generation → turn/end baseline. */
+  const tasks = new Map()
+
+  ctx.effect(() => () => { tasks.clear() }, 'byplay: task baselines')
+  ctx.effect(() => installAgentHandleCapture(ctx), 'byplay: agent handle capture')
+
+  //#region temporary side conversations and physical deletion
+
+  /** Serialize plugin-owned state writes (pending-deletion list). */
+  let stateWrite = Promise.resolve()
+  function queueState(operation) {
+    const run = stateWrite.then(operation, operation)
+    stateWrite = run.then(() => undefined, () => undefined)
+    return run
+  }
+  function markPendingDelete(id) {
+    return queueState(async () => {
+      const ids = await readPendingDeletes(stateFile)
+      if (!ids.includes(id)) {
+        ids.push(id)
+        await writePendingDeletes(stateFile, ids)
+      }
+    })
+  }
+  function clearPendingDelete(id) {
+    return queueState(async () => {
+      const ids = await readPendingDeletes(stateFile)
+      const next = ids.filter(item => item !== id)
+      if (next.length !== ids.length) await writePendingDeletes(stateFile, next)
+    })
+  }
+
+  async function listSummaries() {
+    const listed = await ctx.sessionController.list({})
+    return Array.isArray(listed?.items) ? listed.items : []
+  }
+
+  async function findSummary(id) {
+    return (await listSummaries()).find(item => item.sessionId === id)
+  }
+
+  /** Remove the per-session projection checkpoint files (current JSON storage layout). */
+  async function removeProjectionCacheFiles(id) {
+    const root = path.join(homeDir, 'storages', 'session_projcache', 'sessions')
+    let entries
+    try {
+      entries = await fs.readdir(root, { withFileTypes: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') return 0
+      throw error
+    }
+    let removed = 0
+    for (const entry of entries) {
+      if (!entry.isFile()) continue
+      const name = entry.name
+      if (name !== `${id}.json` && !name.startsWith(`${id}.json.`)) continue
+      await fs.rm(path.join(root, name), { force: true })
+      removed++
+    }
+    return removed
+  }
+
+  /**
+   * Remove a Session's stored log artifact. The shipped JSONL backend stores
+   * one directory per Session named after its id; a different backend's
+   * `location.path` is removed as a single artifact unless it follows that
+   * per-id directory layout. A fallback scans the known JSONL root so a
+   * missing/opaque `location` cannot leave the log behind.
+   */
+  async function removeSessionLogs(id, locationPath) {
+    const targets = new Set()
+    if (typeof locationPath === 'string' && locationPath !== '') {
+      const directory = path.dirname(locationPath)
+      targets.add(path.basename(directory) === id ? directory : locationPath)
+    }
+    try {
+      const sessionsRoot = path.join(homeDir, 'sessions')
+      for (const slug of await fs.readdir(sessionsRoot)) {
+        const candidate = path.join(sessionsRoot, slug, id)
+        let exists = false
+        try {
+          exists = (await fs.stat(candidate)).isDirectory()
+        } catch {
+          exists = false
+        }
+        if (!exists) continue
+        targets.add(candidate)
+      }
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    let removed = 0
+    for (const target of targets) {
+      await fs.rm(target, { recursive: true, force: true })
+      removed++
+    }
+    return removed
+  }
+
+  /**
+   * Delete everything the Session owns: workspace accounting, archive/pin
+   * membership, projection checkpoints and the stored log. Callers have
+   * already established that the Session is not live in this Host process.
+   */
+  async function physicalDeleteNow(id) {
+    let locationPath
+    const persistence = ctx.get('sessionPersistence')
+    if (persistence !== undefined && typeof persistence.stat === 'function') {
+      try {
+        const snapshot = await persistence.stat(id)
+        locationPath = snapshot?.location?.path
+      } catch {
+        // The fallback scan below still removes the known JSONL layout.
+      }
+    }
+    // Detach before the log disappears: Workspace.sessionIds filters its
+    // record through the header index and would otherwise hide the entry.
+    for (const workspace of ctx.workspaceRegistry.list()) {
+      try {
+        if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(id)
+          && typeof workspace.detachSession === 'function') {
+          await workspace.detachSession(id)
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`[dsh-byplay] could not detach "${id}" from a workspace: ${errorText(error)}`)
+      }
+    }
+    try {
+      if (typeof ctx.workspaceRegistry.unarchiveSession === 'function') await ctx.workspaceRegistry.unarchiveSession(id)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-byplay] could not clear archive state for "${id}": ${errorText(error)}`)
+    }
+    try {
+      if (typeof ctx.workspaceRegistry.unpinSession === 'function') await ctx.workspaceRegistry.unpinSession(id)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-byplay] could not clear pin state for "${id}": ${errorText(error)}`)
+    }
+    const removedCacheFiles = await removeProjectionCacheFiles(id)
+    const removedLogTargets = await removeSessionLogs(id, locationPath)
+    try {
+      // A cold Session has no session/disposed edge, so tell Client catalogs
+      // through the same Host event the Session controller emits on disposal.
+      ctx.emit?.('api-session/removed', id)
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-byplay] could not announce removal of "${id}": ${errorText(error)}`)
+    }
+    return { removedCacheFiles, removedLogTargets }
+  }
+
+  /** Release the live Agent whose AgentHandle this plugin captured, if any. */
+  async function releaseLiveAgent(id) {
+    const agent = ctx.agents.get(id)
+    if (agent === undefined) return false
+    const handle = agentHandleStore().get(id)
+    if (handle === undefined || handle.agent !== agent || typeof handle.dispose !== 'function') return false
+    await handle.dispose()
+    agentHandleStore().delete(id)
+    return true
+  }
+
+  /**
+   * Permanently delete one Session.
+   * - A cold Session is removed immediately.
+   * - A live Session whose AgentHandle was captured when its Agent was created
+   *   is released first (handle.dispose stops the loop, detaches the Session
+   *   and closes its write handle) and then removed immediately.
+   * - If the live Agent predates this plugin generation (so no handle was
+   *   captured), the Session is archived and recorded as pending deletion,
+   *   completed on the next Host start.
+   */
+  async function deleteSessionById(id) {
+    if (id === undefined || typeof id !== 'string' || id.trim() === '') {
+      throw new ToolArgsError(['session_id must be a non-empty session id string'])
+    }
+    const summary = await findSummary(id)
+    if (summary === undefined) throw new Error(`session "${id}" was not found`)
+    if (summary.origin === 'subagent') {
+      throw new Error(`session "${id}" is a subagent session; subagent sessions are managed by their parent session and cannot be deleted here`)
+    }
+    const agent = ctx.agents.get(id)
+    if (agent !== undefined && agent.status !== 'idle') {
+      throw new Error(`session "${id}" is running; stop its current turn before deleting it`)
+    }
+    const live = agent !== undefined || ctx.sessions.get(id) !== undefined
+    if (live) {
+      let released = false
+      try {
+        released = await releaseLiveAgent(id)
+      } catch (error) {
+        throw new Error(`could not release the live Session "${id}" for deletion: ${errorText(error)}`)
+      }
+      const stillLive = ctx.sessions.get(id) !== undefined || ctx.agents.get(id) !== undefined
+        || (typeof ctx.sessions.list === 'function' && ctx.sessions.list().some(session => session.id === id))
+      if (released && !stillLive) {
+        const removed = await physicalDeleteNow(id)
+        tasks.delete(id)
+        await clearPendingDelete(id)
+        return {
+          deleted: true,
+          pending: false,
+          released_live_agent: true,
+          ...removed,
+          note: 'The live Agent was released, and the Session log, projection cache and workspace membership were permanently removed.',
+        }
+      }
+      await markPendingDelete(id)
+      let archived = false
+      try {
+        if (!ctx.workspaceRegistry.archivedSessionIds.includes(id)) {
+          await ctx.workspaceRegistry.archiveSession(id)
+        }
+        archived = ctx.workspaceRegistry.archivedSessionIds.includes(id)
+      } catch (error) {
+        ctx.logger?.warn?.(`[dsh-byplay] could not archive "${id}" while scheduling its deletion: ${errorText(error)}`)
+      }
+      return {
+        deleted: false,
+        pending: true,
+        archived,
+        note: archived
+          ? 'This Session is loaded in the current DSH process. It was archived now; its stored data will be permanently removed the next time DSH starts.'
+          : 'This Session is loaded in the current DSH process. Its stored data will be permanently removed the next time DSH starts.',
+      }
+    }
+    const removed = await physicalDeleteNow(id)
+    tasks.delete(id)
+    await clearPendingDelete(id)
+    return {
+      deleted: true,
+      pending: false,
+      ...removed,
+      note: 'The Session log, its projection cache and its workspace membership were permanently removed.',
+    }
+  }
+
+  /**
+   * Promote a temporary side conversation to a regular, listed Session. The
+   * Session header cannot be rewritten, so this creates an ordinary fork at
+   * the latest completed-turn boundary and archives the old side Session.
+   */
+  async function promoteSideSession(id) {
+    const summary = await findSummary(id)
+    if (summary === undefined) throw new Error(`session "${id}" was not found`)
+    if (summary.origin !== 'side') {
+      throw new Error(`session "${id}" is not a side conversation; only an origin=side Session can be promoted`)
+    }
+    if (ctx.workspaceRegistry.archivedSessionIds.includes(id)) {
+      throw new Error(`session "${id}" is archived; archived side conversations cannot be promoted`)
+    }
+    if (summary.running === true || (ctx.agents.get(id)?.status ?? 'idle') !== 'idle') {
+      throw new Error(`session "${id}" is running; wait for its current turn to finish before promoting it`)
+    }
+    let childId
+    try {
+      childId = (await ctx.sessionController.fork({ sessionId: id })).sessionId
+    } catch (error) {
+      throw new Error(`could not promote Session "${id}": ${error.code ?? 'error'}: ${errorText(error)}`)
+    }
+    let acceptedTitle
+    try {
+      const source = ctx.sessions.get(id)
+      const title = source === undefined ? undefined : titleOf(ctx, source)
+      if (title !== undefined) {
+        acceptedTitle = (await ctx.sessionController.rename({ sessionId: childId, title })).title
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`[dsh-byplay] promoted "${id}" but could not copy its title: ${errorText(error)}`)
+    }
+    let sideArchived = false
+    let warning
+    try {
+      await ctx.workspaceRegistry.archiveSession(id)
+      sideArchived = true
+    } catch (error) {
+      warning = `created ordinary Session "${childId}" but could not archive the old side Session "${id}": ${errorText(error)}`
+      ctx.logger?.warn?.(`[dsh-byplay] ${warning}`)
+    }
+    return {
+      action: 'promote',
+      session_id: childId,
+      promoted_from: id,
+      origin: 'ordinary',
+      listed_in_sidebar: true,
+      side_archived: sideArchived,
+      ...(acceptedTitle === undefined ? {} : { title: acceptedTitle }),
+      ...(warning === undefined ? {} : { warning }),
+      note: 'The promoted Session is a new ordinary Session with the side conversation\'s history up to its latest completed turn. The old side Session is temporary and was archived.',
+    }
+  }
+
+  /**
+   * Startup work for the first Host generation of this process:
+   *  1. finish physical deletions scheduled by the previous generation;
+   *  2. softly clean this plugin's temporary side conversations: archive the
+   *     `origin: 'side'` Sessions that existed before this generation started.
+   */
+  async function runStartupWork() {
+    const pending = await readPendingDeletes(stateFile)
+    if (pending.length > 0) {
+      const remaining = []
+      for (const id of pending) {
+        try {
+          if (ctx.sessions.get(id) !== undefined || ctx.agents.get(id) !== undefined) {
+            remaining.push(id)
+            continue
+          }
+          await physicalDeleteNow(id)
+          tasks.delete(id)
+        } catch (error) {
+          ctx.logger?.warn?.(`[dsh-byplay] could not finish pending deletion of "${id}": ${errorText(error)}`)
+          remaining.push(id)
+        }
+      }
+      await queueState(async () => { await writePendingDeletes(stateFile, remaining) })
+    }
+    const archivedNow = new Set(ctx.workspaceRegistry.archivedSessionIds)
+    let archivedCount = 0
+    const listed = await listSummaries()
+    for (const item of listed) {
+      if (item.origin !== 'side') continue
+      if (archivedNow.has(item.sessionId)) continue
+      // Never touch a side conversation created during this same process
+      // generation (for example during a UI action or an HMR reload).
+      if (typeof item.updatedAt === 'number' && item.updatedAt >= applyStartedAt) continue
+      try {
+        await ctx.workspaceRegistry.archiveSession(item.sessionId)
+        archivedNow.add(item.sessionId)
+        archivedCount++
+      } catch (error) {
+        ctx.logger?.warn?.(`[dsh-byplay] could not archive temporary side Session "${item.sessionId}" on startup: ${errorText(error)}`)
+      }
+    }
+    if (archivedCount > 0) {
+      ctx.logger?.info?.(`[dsh-byplay] archived ${archivedCount} temporary side Session(s) from a previous run`)
+    }
+  }
+
+  const rootContext = contextRoot(ctx)
+  const startups = startupRegistry()
+  if (!startups.has(rootContext)) {
+    const entry = {}
+    entry.promise = runStartupWork().catch((error) => {
+      ctx.logger?.warn?.(`[dsh-byplay] startup maintenance failed: ${errorText(error)}`)
+    })
+    startups.set(rootContext, entry)
+  }
+
+  //#endregion
+
+  async function dispatchTask(caller, targetId, text, signal) {
+    if (targetId === caller.id) {
+      throw new Error('cannot send an agent task to the calling Session itself')
+    }
+    assertNotArchived(ctx, targetId)
+    const target = await resolveOrdinaryAgent(ctx, targetId, signal)
+    signal?.throwIfAborted()
+    assertNotArchived(ctx, targetId)
+    const message = relayMessage(caller.id, text)
+    const baselineSeq = target.session.seq - 1
+    target.steer(message)
+    tasks.set(targetId, { baselineSeq, senderSessionId: caller.id, assignedAt: Date.now() })
+    if (tasks.size > 500) {
+      for (const key of [...tasks.keys()].slice(0, 100)) tasks.delete(key)
+    }
+    return { messageId: message.id, baselineSeq }
+  }
+
+  async function createAction(args, exec, caller) {
+    const title = cleanOptionalText(args.title, 'title')
+    const prompt = cleanOptionalText(args.prompt, 'prompt')
+    const workspace = ctx.workspaceRegistry.list().find(ws => ws.sessionIds.includes(caller.id))
+    const request = {}
+    if (workspace !== undefined) request.workspaceId = workspace.id
+    else if (typeof caller.session?.header?.cwd === 'string' && caller.session.header.cwd !== '') {
+      request.cwd = caller.session.header.cwd
+    }
+    const preset = cleanOptionalText(args.agent_preset, 'agent_preset')
+    if (preset !== undefined) request.agentPreset = preset
+
+    const created = await ctx.sessionController.create(request)
+    const id = created.sessionId
+    // Permission policy is a native per-Session concern. A brand-new Session
+    // otherwise starts at the deployment default; the user asked agent-created
+    // ordinary sessions to inherit the caller's current native preset. This
+    // writes the normal permission events through DSH's own service, not a
+    // plugin-owned allow/deny rule.
+    let inheritedPermission
+    let permissionPreset
+    let permissionWarning
+    const presets = ctx.get('permissionPresets')
+    if (presets === undefined || typeof presets.current !== 'function' || typeof presets.setPreset !== 'function') {
+      permissionWarning = 'the deployment mounts no switchable permissionPresets service; the new Session keeps its native default preset'
+    } else {
+      try {
+        const currentPreset = presets.current(caller.session)
+        if (typeof currentPreset === 'string' && currentPreset !== 'custom' && presets.names?.includes(currentPreset) === true) {
+          presets.setPreset({ sessionId: id, preset: currentPreset })
+          inheritedPermission = currentPreset
+          permissionPreset = currentPreset
+        } else {
+          permissionWarning = `caller preset "${String(currentPreset)}" cannot be applied by name; the new Session keeps its native default preset`
+        }
+      } catch (error) {
+        // Creation itself succeeded. Never hide it because policy inheritance
+        // could not be applied; report the fallback preset in the result below.
+        permissionWarning = `could not inherit the caller permission preset (${errorText(error)}); the new Session keeps its native default preset`
+        ctx.logger?.warn?.(`[dsh-byplay] could not inherit permission preset for "${id}": ${errorText(error)}`)
+      }
+      if (permissionPreset === undefined) {
+        try {
+          const effective = presets.current(ctx.sessions.get(id))
+          if (typeof effective === 'string') permissionPreset = effective
+        } catch { /* reporting only */ }
+      }
+    }
+    let acceptedTitle
+    if (title !== undefined) {
+      try {
+        acceptedTitle = (await ctx.sessionController.rename({ sessionId: id, title })).title
+      } catch (error) {
+        throw new Error(`created Session "${id}" but could not rename it: ${errorText(error)}`)
+      }
+    }
+    const value = {
+      action: 'create',
+      session_id: id,
+      listed_in_sidebar: true,
+      ...(acceptedTitle === undefined ? {} : { title: acceptedTitle }),
+      ...(created.agentPreset === undefined ? {} : { agent_preset: created.agentPreset }),
+      permission_inherited: inheritedPermission !== undefined,
+      ...(inheritedPermission === undefined ? {} : { inherited_permission_preset: inheritedPermission }),
+      ...(permissionPreset === undefined ? {} : { permission_preset: permissionPreset }),
+      ...(permissionWarning === undefined ? {} : { permission_warning: permissionWarning }),
+    }
+    if (prompt !== undefined) {
+      try {
+        const delivered = await dispatchTask(caller, id, prompt, exec.signal)
+        value.message_accepted = true
+        value.message_id = delivered.messageId
+        value.task_baseline_seq = delivered.baselineSeq
+      } catch (error) {
+        throw new Error(`created Session "${id}" but could not deliver the prompt: ${errorText(error)}. Retry delivery with action "send" and session_id "${id}".`)
+      }
+    }
+    return value
+  }
+
+  async function forkAction(args, exec, caller) {
+    const sourceId = args.session_id === undefined ? caller.id : cleanId(args.session_id, 'session_id')
+    const prompt = cleanOptionalText(args.prompt, 'prompt')
+    const title = cleanOptionalText(args.title, 'title')
+    const sidebar = args.sidebar !== false
+    const request = { sessionId: sourceId }
+    if (args.at_seq !== undefined) {
+      if (!Number.isSafeInteger(args.at_seq) || args.at_seq < 0) {
+        throw new ToolArgsError(['at_seq must be a non-negative safe integer when supplied'])
+      }
+      request.atSeq = args.at_seq
+    }
+    if (sidebar) request.origin = 'side'
+    let childId
+    try {
+      childId = (await ctx.sessionController.fork(request)).sessionId
+    } catch (error) {
+      throw new Error(`could not fork Session "${sourceId}": ${error.code ?? 'error'}: ${errorText(error)}`)
+    }
+    let acceptedTitle
+    if (title !== undefined) {
+      try {
+        acceptedTitle = (await ctx.sessionController.rename({ sessionId: childId, title })).title
+      } catch (error) {
+        throw new Error(`forked Session "${childId}" but could not rename it: ${errorText(error)}`)
+      }
+    }
+    const value = {
+      action: 'fork',
+      session_id: childId,
+      parent_session_id: sourceId,
+      listed_in_sidebar: !sidebar,
+      origin: sidebar ? 'side' : 'ordinary',
+      ...(acceptedTitle === undefined ? {} : { title: acceptedTitle }),
+      ...(sidebar ? { presentation: 'right_sidebar_when_source_is_on_screen' } : {}),
+    }
+    if (prompt !== undefined) {
+      try {
+        const delivered = await dispatchTask(caller, childId, prompt, exec.signal)
+        value.message_accepted = true
+        value.message_id = delivered.messageId
+        value.task_baseline_seq = delivered.baselineSeq
+      } catch (error) {
+        throw new Error(`forked Session "${childId}" but could not deliver the prompt: ${errorText(error)}. Retry delivery with action "send" and session_id "${childId}".`)
+      }
+    }
+    return value
+  }
+
+  async function sendAction(args, exec, caller) {
+    const targetId = cleanId(args.session_id, 'session_id')
+    const prompt = cleanText(args.prompt, 'prompt')
+    const delivered = await dispatchTask(caller, targetId, prompt, exec.signal)
+    return {
+      action: 'send',
+      session_id: targetId,
+      message_accepted: true,
+      message_id: delivered.messageId,
+      task_baseline_seq: delivered.baselineSeq,
+      note: 'Accepted into the target inbox; this is not a reply. Use action "wait" or "status" to observe completion.',
+    }
+  }
+
+  async function promoteAction(args) {
+    const targetId = cleanId(args.session_id, 'session_id')
+    return promoteSideSession(targetId)
+  }
+
+  async function deleteAction(args, exec, caller) {
+    const targetId = cleanId(args.session_id, 'session_id')
+    if (args.confirm !== true) {
+      throw new ToolArgsError(['delete is permanent; pass confirm: true to acknowledge the removal'])
+    }
+    if (targetId === caller.id) {
+      throw new Error('cannot delete the calling Session itself')
+    }
+    const result = await deleteSessionById(targetId)
+    return { action: 'delete', session_id: targetId, ...result }
+  }
+
+  async function listAction(args, exec) {
+    const limit = args.limit === undefined ? DEFAULT_LIST_LIMIT : args.limit
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+      throw new ToolArgsError([`limit must be an integer between 1 and ${MAX_LIST_LIMIT}`])
+    }
+    const includeSide = args.include_side !== false
+    const archived = new Set(ctx.workspaceRegistry.archivedSessionIds)
+    const listed = await ctx.sessionController.list({}, exec.signal)
+    const items = listed.items
+      .filter(item => item.origin !== 'subagent' && !archived.has(item.sessionId) && (includeSide || item.origin !== 'side'))
+      .slice(0, limit)
+      .map((item) => {
+        const title = titleOf(ctx, ctx.sessions.get(item.sessionId))
+        return {
+          session_id: item.sessionId,
+          ...(title === undefined ? {} : { title }),
+          origin: item.origin ?? 'ordinary',
+          running: item.running === true,
+          blank: item.blank === true,
+          ...(item.parentSessionId === undefined ? {} : { parent_session_id: item.parentSessionId }),
+          ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
+          updated_at: item.updatedAt,
+        }
+      })
+    return { action: 'list', sessions: items }
+  }
+
+  async function statusAction(args, exec, caller) {
+    const ids = readIds(args.session_ids, 'session_ids', args.session_id === undefined ? caller.id : cleanId(args.session_id, 'session_id'))
+    const sessions = []
+    for (const id of ids) {
+      if (exec.signal.aborted) throw exec.signal.reason ?? new Error('aborted')
+      sessions.push(await inspectSession(ctx, id, tasks))
+    }
+    return { action: 'status', sessions }
+  }
+
+  async function waitAction(args, exec) {
+    const ids = readIds(args.session_ids, 'session_ids')
+    if (ids.length === 0) {
+      throw new ToolArgsError(['wait requires session_ids with at least one session id'])
+    }
+    const timeoutMs = args.timeout_ms === undefined ? DEFAULT_WAIT_MS : args.timeout_ms
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > MAX_WAIT_MS) {
+      throw new ToolArgsError([`timeout_ms must be an integer from 0 to ${MAX_WAIT_MS}`])
+    }
+    const deadline = Date.now() + timeoutMs
+    let sessions = []
+    while (true) {
+      exec.signal.throwIfAborted()
+      sessions = []
+      for (const id of ids) {
+        const tracked = tasks.get(id)
+        const agent = ctx.agents.get(id)
+        if (tracked !== undefined && agent !== undefined && agent.status !== 'idle') {
+          // A busy tracked session cannot be complete. Skip the event-log read
+          // until it settles or reaches the timeout.
+          sessions.push({ session_id: id, exists: true, running: true, task_done: false, complete: false })
+        } else {
+          sessions.push(await inspectSession(ctx, id, tasks))
+        }
+      }
+      const missing = sessions.find(item => item.exists === false)
+      if (missing !== undefined) {
+        throw new Error(`session "${missing.session_id}" could not be inspected: ${missing.error}`)
+      }
+      if (sessions.every(item => item.complete)) {
+        return { action: 'wait', timed_out: false, sessions }
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0 || exec.signal.aborted) {
+        // Enrich a timed-out result with the latest answer/status for busy rows.
+        const detailed = []
+        for (const item of sessions) {
+          if (item.running === true && item.task_done === false) detailed.push(await inspectSession(ctx, item.session_id, tasks))
+          else detailed.push(item)
+        }
+        return { action: 'wait', timed_out: true, sessions: detailed }
+      }
+      await sleep(Math.min(250, remaining), exec.signal)
+    }
+  }
+
+  ctx.tools.register({
+    name: 'byplay',
+    host: 'independent',
+    description: 'Create, branch, message, monitor, promote, and permanently delete ordinary user-facing DSH sessions. Use it when the user wants the agent itself to start parallel work in independent visible sessions or in a right-sidebar side branch. Sidebar branches are temporary by default (archived after a DSH restart) until promoted to an ordinary listed Session. Subagent delegation is separate: keep using the official subagent and workflow tools for subagents. Sessions created here follow native DSH permissions, approvals, workspace rules, and persistence.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ACTIONS,
+          description: 'create: new independent listed session (optional initial prompt). fork: branch a session, by default into the right sidebar as a temporary origin=side conversation. send: deliver a message to an existing ordinary session. list: discover ordinary sessions. status: inspect current state and latest answer. wait: wait until tracked work settles or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation). delete: permanently delete a Session (requires confirm: true; a live Session with a captured AgentHandle is released and removed immediately, otherwise it is archived now and physically removed on the next DSH start).',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Target session for send, source session for fork (default: current session), single target for status, the side conversation for promote, or the Session for delete. Required for send, promote, and delete.',
+        },
+        session_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: `Up to ${MAX_IDS} target session ids for status or wait.`,
+        },
+        prompt: {
+          type: 'string',
+          description: 'Task text to deliver as an attributed agent-message. Optional for create/fork (omit to create an idle session); required for send. Delivery is a fire-and-forget inbox acceptance, not a reply.',
+        },
+        title: {
+          type: 'string',
+          description: 'Optional nonblank title for create or fork.',
+        },
+        sidebar: {
+          type: 'boolean',
+          description: 'For fork: true (default) creates an origin=side conversation that opens in the right sidebar when its source is on screen; false creates an ordinary listed fork.',
+        },
+        at_seq: {
+          type: 'integer',
+          minimum: 0,
+          description: 'For fork: optional inclusive source event sequence boundary. Omit to fork at the latest completed turn.',
+        },
+        agent_preset: {
+          type: 'string',
+          description: 'For create: optional agent preset id. Omit for the deployment default.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_LIST_LIMIT,
+          description: `For list: maximum rows, 1..${MAX_LIST_LIMIT} (default ${DEFAULT_LIST_LIMIT}).`,
+        },
+        include_side: {
+          type: 'boolean',
+          description: 'For list: include origin=side right-sidebar branches (default true).',
+        },
+        timeout_ms: {
+          type: 'integer',
+          minimum: 0,
+          maximum: MAX_WAIT_MS,
+          description: `For wait: maximum wait in milliseconds, 0..${MAX_WAIT_MS} (default ${DEFAULT_WAIT_MS}). A timeout returns timed_out=true with session statuses instead of an error.`,
+        },
+        confirm: {
+          type: 'boolean',
+          description: 'For delete: must be true to acknowledge that the Session is permanently removed and cannot be recovered.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+        throw new ToolArgsError(['arguments must be an object'])
+      }
+      if (!ACTIONS.includes(args.action)) {
+        throw new ToolArgsError([`action must be one of: ${ACTIONS.join(', ')}`])
+      }
+      const caller = requireCaller(exec)
+      let value
+      switch (args.action) {
+        case 'create': value = await createAction(args, exec, caller); break
+        case 'fork': value = await forkAction(args, exec, caller); break
+        case 'send': value = await sendAction(args, exec, caller); break
+        case 'list': value = await listAction(args, exec); break
+        case 'status': value = await statusAction(args, exec, caller); break
+        case 'wait': value = await waitAction(args, exec); break
+        case 'promote': value = await promoteAction(args); break
+        case 'delete': value = await deleteAction(args, exec, caller); break
+        default: throw new ToolArgsError([`unsupported action "${args.action}"`])
+      }
+      return JSON.stringify(value, null, 2)
+    },
+  })
+
+  // Browser half → Host physical deletion. The route rides DSH's authenticated
+  // connection carrier (same pattern as other bundled plugins' local APIs).
+  ctx.inject?.(['connection'], (scope) => {
+    const connection = scope.connection ?? scope.get?.('connection')
+    if (connection === undefined || typeof connection.fetch?.register !== 'function') return
+    const failure = (code, message, status = 200) => Response.json(
+      { ok: false, error: { code, message } },
+      { status },
+    )
+    scope.effect(() => connection.fetch.register({
+      path: '/api/dsh-byplay/delete',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const contentType = (request.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
+          if (contentType !== 'application/json') {
+            return new Response('content type must be application/json', { status: 415 })
+          }
+          let payload
+          try {
+            payload = await request.json()
+          } catch {
+            return failure('bad-request', 'body is not JSON', 400)
+          }
+          if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+            return failure('bad-request', 'payload must be an object', 400)
+          }
+          const id = typeof payload.sessionId === 'string' ? payload.sessionId.trim() : ''
+          if (id === '' || id.length > 200) {
+            return failure('bad-request', 'sessionId must be a non-empty string', 400)
+          }
+          const value = await deleteSessionById(id)
+          return Response.json({ ok: true, value })
+        } catch (error) {
+          return failure('delete-failed', errorText(error))
+        }
+      },
+    }), 'byplay: delete route')
+  })
+}

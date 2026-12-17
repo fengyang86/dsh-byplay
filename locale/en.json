@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Byplay",
+    "description": "Byplay: open a temporary side conversation in the right sidebar at any time while your main Session keeps working — with full live history and input. Side chats are archived after a DSH restart unless promoted to a regular listed Session, and can be deleted permanently. The built-in `byplay` agent tool creates, branches, messages, awaits, promotes and deletes ordinary independent Sessions. Native DSH presets, approvals and sandboxing are inherited; no plugin-owned guard."
+  }
+}
