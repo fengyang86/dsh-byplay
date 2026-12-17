@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Byplay (dsh-byplay)",
+    "zh": "侧聊 Byplay"
+  },
+  "description": {
+    "en": "DSH plugin index for Byplay, published by fengyang86.",
+    "zh": "fengyang86 发布的 Byplay（侧聊）DSH 插件索引。"
+  },
+  "plugins": [
+    {
+      "name": "dsh-byplay",
+      "title": {
+        "en": "Byplay",
+        "zh": "侧聊"
+      },
+      "description": {
+        "en": "Temporary right-sidebar side conversations with full live history, promote to a regular Session and permanent delete, plus the byplay agent tool for creating, branching, messaging, promoting, deleting and waiting on ordinary DSH sessions.",
+        "zh": "在右侧栏开启临时侧聊并实时显示完整历史，可将侧聊转为普通会话或永久删除；内置 byplay 智能体工具，用于创建、分支、派发、等待、转正和删除普通独立会话。"
+      },
+      "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzNiIgaGVpZ2h0PSIzNiIgdmlld0JveD0iMCAwIDM2IDM2IiBmaWxsPSJub25lIj4KICA8cmVjdCB4PSI0IiB5PSI1IiB3aWR0aD0iMjAiIGhlaWdodD0iMTQiIHJ4PSI1IiBmaWxsPSIjNEY3Q0Y3Ii8+CiAgPHBhdGggZD0iTTkgMTcuNVYyNS41TDE2IDE5LjJIOVYxNy41WiIgZmlsbD0iIzRGN0NGNyIvPgogIDxyZWN0IHg9IjE0IiB5PSIxNyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjEzIiByeD0iNC41IiBmaWxsPSIjMkZBRjlBIi8+CiAgPHBhdGggZD0iTTI3IDI4LjVWMzMuNUwyMS41IDI5LjJIMjdWMjguNVoiIGZpbGw9IiMyRkFGOUEiLz4KICA8Y2lyY2xlIGN4PSIxMCIgY3k9IjEyIiByPSIxLjM1IiBmaWxsPSIjRkZGRkZGIiBmaWxsLW9wYWNpdHk9IjAuOTIiLz4KICA8Y2lyY2xlIGN4PSIxNSIgY3k9IjEyIiByPSIxLjM1IiBmaWxsPSIjRkZGRkZGIiBmaWxsLW9wYWNpdHk9IjAuOTIiLz4KICA8Y2lyY2xlIGN4PSIyMCIgY3k9IjEyIiByPSIxLjM1IiBmaWxsPSIjRkZGRkZGIiBmaWxsLW9wYWNpdHk9IjAuOTIiLz4KICA8Y2lyY2xlIGN4PSIyMCIgY3k9IjIzLjUiIHI9IjEuMjUiIGZpbGw9IiNGRkZGRkYiIGZpbGwtb3BhY2l0eT0iMC45MiIvPgogIDxjaXJjbGUgY3g9IjI1IiBjeT0iMjMuNSIgcj0iMS4yNSIgZmlsbD0iI0ZGRkZGRiIgZmlsbC1vcGFjaXR5PSIwLjkyIi8+Cjwvc3ZnPgo=",
+      "author": "fengyang86",
+      "homepage": "https://github.com/fengyang86/dsh-byplay#readme",
+      "repository": {
+        "url": "https://github.com/fengyang86/dsh-byplay"
+      },
+      "versions": [
+        {
+          "version": "0.4.0",
+          "publishTimestamp": 1797473458,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": "^0.3.0-rc.2"
+          }
+        }
+      ]
+    }
+  ]
+}
