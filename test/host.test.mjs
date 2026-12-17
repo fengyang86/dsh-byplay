@@ -25,16 +25,28 @@ function harness(options = {}) {
       this.sessionIds = this.sessionIds.filter(id => id !== sessionId)
     },
   }
+  function makeModel(id, initial) {
+    let current = initial === undefined ? undefined : { ...initial }
+    return {
+      current() { return current === undefined ? undefined : { ...current } },
+      select(selection) {
+        ops.push({ op: 'modelSelect', id, selection: { ...selection } })
+        current = { ...selection }
+      },
+    }
+  }
   const caller = {
     id: 'caller',
-    session: { id: 'caller', header: { cwd: 'D:\\work' }, seq: 10 },
+    session: { id: 'caller', header: { cwd: 'D:\\work', agentPreset: options.callerPreset ?? 'standard' }, seq: 10 },
+    model: makeModel('caller', options.callerModel),
   }
+  caller.ctx = { id: 'caller-ctx' }
   agents.set('caller', caller)
   sessions.set('caller', caller.session)
-  function makeTarget(id, origin) {
+  function makeTarget(id, origin, agentPreset = 'standard', initialModel) {
     const session = {
       id,
-      header: { cwd: 'D:\\work', ...(origin === undefined ? {} : { origin }) },
+      header: { cwd: 'D:\\work', agentPreset, ...(origin === undefined ? {} : { origin }) },
       seq: 1,
       async readEvents() { return [] },
     }
@@ -42,6 +54,8 @@ function harness(options = {}) {
       id,
       status: 'idle',
       session,
+      ctx: { id: `${id}-ctx` },
+      model: makeModel(id, initialModel),
       steer(message) { ops.push({ op: 'steer', id, message }) },
     }
     sessions.set(id, session)
@@ -52,8 +66,9 @@ function harness(options = {}) {
     async create(request) {
       ops.push({ op: 'create', request: structuredClone(request) })
       const id = `created-${seq++}`
-      makeTarget(id)
-      return { sessionId: id, agentPreset: 'standard' }
+      const preset = request.agentPreset ?? 'standard'
+      makeTarget(id, undefined, preset)
+      return { sessionId: id, agentPreset: preset }
     },
     async rename(request) {
       ops.push({ op: 'rename', request: structuredClone(request) })
@@ -62,7 +77,7 @@ function harness(options = {}) {
     async fork(request) {
       ops.push({ op: 'fork', request: structuredClone(request) })
       const id = `forked-${seq++}`
-      makeTarget(id, request.origin)
+      makeTarget(id, request.origin, options.forkPreset ?? 'standard', options.forkModel)
       return { sessionId: id }
     },
     async resolveAgent(id) {
@@ -99,6 +114,15 @@ function harness(options = {}) {
     },
   }
   let tool
+  const routes = new Map()
+  const connection = {
+    fetch: {
+      register(definition) {
+        routes.set(definition.path, definition)
+        return () => { routes.delete(definition.path) }
+      },
+    },
+  }
   const ctx = {
     tools: { register(definition) { tool = definition } },
     sessions: { get: id => sessions.get(id) },
@@ -106,10 +130,14 @@ function harness(options = {}) {
     sessionController,
     workspaceRegistry,
     effect(fn) { fn() },
+    inject(names, callback) {
+      if (names.includes('connection')) callback({ connection, get: name => ctx.get(name), effect: fn => fn() })
+    },
     logger: { warn() {}, info() {} },
     emit(name, ...args) { events.push({ name, args }) },
     get(name) {
-      if (name === 'permissionPresets') return permissionPresets
+      if (name === 'permissionPresets') return options.permissionPresets ?? permissionPresets
+      if (name === 'agentPresets') return options.agentPresets
       if (name === 'sessionProjections') return { getProjections: () => ({ values: { title: 'Example title' } }) }
       return extraServices[name]
     },
@@ -119,7 +147,7 @@ function harness(options = {}) {
   const signal = new AbortController().signal
   const h = {
     tool, ops, sessions, agents, caller, signal, ctx, home, workspace, workspaceRegistry, archived, listed, events,
-    extra: extraServices,
+    extra: extraServices, routes, permissionPresets, seq: () => seq,
     exec: { agent: caller, signal },
     async call(args) {
       return JSON.parse(await tool.execute(args, { agent: caller, signal }))
@@ -146,29 +174,34 @@ test('registers one model-facing tool with a strict schema', () => {
   assert.equal(h.tool.name, 'byplay')
   assert.equal(h.tool.host, 'independent')
   assert.deepEqual(h.tool.parameters.required, ['action'])
-  assert.deepEqual(h.tool.parameters.properties.action.enum, ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete'])
+  assert.deepEqual(h.tool.parameters.properties.action.enum, ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete', 'list_presets'])
   assert.equal(h.tool.parameters.additionalProperties, false)
   assert.equal(h.tool.parameters.properties.confirm.type, 'boolean')
+  assert.equal(h.tool.parameters.properties.agent_preset.type, 'string')
+  assert.equal(h.tool.parameters.properties.permission_preset.type, 'string')
+  assert.match(h.tool.description, /call action "list_presets" and use ask_user_question/)
 })
 
-test('create joins caller workspace, applies native permission preset, and delivers an attributed frozen message', async () => {
-  const h = harness()
+test('create stays independent: inherits only the caller model, keeps native presets by default, and delivers a frozen message', async () => {
+  const callerModel = { provider: 'alibailian', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+  const h = harness({ callerModel, callerPreset: 'csharp' })
   const result = await h.call({ action: 'create', title: 'Child title', prompt: 'Do the work' })
   assert.equal(result.action, 'create')
   assert.equal(result.session_id, 'created-1')
   assert.equal(result.listed_in_sidebar, true)
   assert.equal(result.title, 'Child title')
-  assert.equal(result.inherited_permission_preset, 'danger-full-access')
-  assert.equal(result.permission_inherited, true)
-  assert.equal(result.permission_preset, 'danger-full-access')
-  assert.equal('permission_warning' in result, false)
+  assert.equal(result.agent_preset, 'standard')
+  assert.equal(result.model_inherited, true)
+  assert.deepEqual(result.model_selection, { provider: 'alibailian', model: 'deepseek-v4.1-flash', reasoning_effort: 'high' })
+  assert.equal(result.permission_preset, 'workspace-write')
+  assert.equal('permission_inherited' in result, false)
+  assert.equal('inherited_permission_preset' in result, false)
   assert.equal(result.message_accepted, true)
 
   const create = h.ops.find(item => item.op === 'create')
   assert.deepEqual(create.request, { workspaceId: 'workspace-1' })
-  assert.deepEqual(h.ops.find(item => item.op === 'setPreset').request, {
-    sessionId: 'created-1', preset: 'danger-full-access',
-  })
+  assert.equal(h.ops.some(item => item.op === 'setPreset'), false)
+  assert.deepEqual(h.agents.get('created-1').model.current(), callerModel)
   const steer = h.ops.find(item => item.op === 'steer')
   assert.equal(steer.id, 'created-1')
   assert.equal(Object.isFrozen(steer.message), true)
@@ -178,6 +211,77 @@ test('create joins caller workspace, applies native permission preset, and deliv
   assert.equal(steer.message.source.form, 'relay')
   assert.equal(steer.message.source.senderSessionId, 'caller')
   assert.match(steer.message.content[0].text, /^Session caller sent a message:/)
+})
+
+test('create passes explicit user-chosen agent and permission presets through before dispatching', async () => {
+  const h = harness({ callerModel: { provider: 'p', model: 'caller-model' }, callerPreset: 'csharp' })
+  const result = await h.call({
+    action: 'create', agent_preset: 'cordis', permission_preset: 'danger-full-access', prompt: 'Go',
+  })
+  assert.equal(result.agent_preset, 'cordis')
+  assert.equal(result.permission_preset, 'danger-full-access')
+  assert.equal(result.model_inherited, true)
+  assert.deepEqual(h.ops.find(item => item.op === 'create').request, { workspaceId: 'workspace-1', agentPreset: 'cordis' })
+  assert.deepEqual(h.ops.find(item => item.op === 'setPreset').request, { sessionId: 'created-1', preset: 'danger-full-access' })
+  const order = h.ops.map(item => item.op)
+  assert.ok(order.indexOf('modelSelect') < order.indexOf('steer'))
+  assert.ok(order.indexOf('setPreset') < order.indexOf('steer'))
+})
+
+test('create rejects an unavailable explicit permission preset before creating anything', async () => {
+  const h = harness()
+  await assert.rejects(
+    () => h.call({ action: 'create', permission_preset: 'root-everything', prompt: 'Go' }),
+    /permission_preset "root-everything" is not available; available: workspace-write, danger-full-access/,
+  )
+  assert.equal(h.ops.some(item => item.op === 'create'), false)
+})
+
+test('create reports model inheritance fallback when the caller has no readable model selection', async () => {
+  const h = harness()
+  const result = await h.call({ action: 'create' })
+  assert.equal(result.model_inherited, false)
+  assert.equal('model_selection' in result, false)
+  assert.equal('model_warning' in result, false)
+  assert.equal(h.agents.get('created-1').model.current(), undefined)
+})
+
+test('list_presets returns selectable agent and permission presets for the user to choose', async () => {
+  const agentPresets = {
+    defaultId: 'standard',
+    async list() {
+      return [
+        { id: 'standard', name: 'Standard', description: 'Default tools', order: 1 },
+        { id: 'csharp', name: 'C#', description: 'C# development', order: 2 },
+        { id: 'broken-one', name: 'Broken', broken: 'import failed' },
+      ]
+    },
+  }
+  const permissionPresets = {
+    names: ['workspace-write', 'danger-full-access', 'auto'],
+    catalog() {
+      return {
+        options: [
+          { value: 'workspace-write', name: 'Workspace write', description: 'Ask before widening access' },
+          { value: 'danger-full-access', name: 'Full access', description: 'No approval prompts' },
+          { value: 'auto', name: 'Auto' },
+        ],
+        defaultPreset: 'workspace-write',
+      }
+    },
+  }
+  const h = harness({ agentPresets, permissionPresets })
+  const result = await h.call({ action: 'list_presets' })
+  assert.equal(result.action, 'list_presets')
+  assert.deepEqual(result.agent_presets, [
+    { id: 'standard', name: 'Standard', description: 'Default tools', is_default: true },
+    { id: 'csharp', name: 'C#', description: 'C# development', is_default: false },
+  ])
+  assert.deepEqual(result.permission_presets, [
+    { value: 'workspace-write', name: 'Workspace write', description: 'Ask before widening access', is_default: true },
+    { value: 'danger-full-access', name: 'Full access', description: 'No approval prompts', is_default: false },
+    { value: 'auto', name: 'Auto', is_default: false },
+  ])
 })
 
 test('fork defaults to an origin=side branch and accepts an initial task', async () => {
@@ -199,6 +303,82 @@ test('fork sidebar=false creates an ordinary listed fork without origin', async 
   assert.equal(result.listed_in_sidebar, true)
   assert.equal('message_accepted' in result, false)
   assert.deepEqual(h.ops.find(item => item.op === 'fork').request, { sessionId: 'caller' })
+})
+
+test('fork snapshots the source current settings into the blank child even when native fork copied stale values', async () => {
+  const presetSelections = []
+  const presetById = new Map([['caller', 'csharp'], ['forked-1', 'standard'], ['forked-2', 'standard']])
+  const agentPresets = {
+    defaultId: 'standard',
+    async list() { return [{ id: 'standard' }, { id: 'csharp' }] },
+    presetForSession(session) { return presetById.get(session.id) ?? null },
+    composedPreset(ctx) { return ctx?.id === 'caller-ctx' ? 'csharp' : undefined },
+    async select(agent, preset) {
+      presetSelections.push({ id: agent.id, preset })
+      presetById.set(agent.id, preset)
+      return preset
+    },
+  }
+  const permission = { child: 'workspace-write' }
+  const permissionPresets = {
+    names: ['workspace-write', 'danger-full-access'],
+    current(session) { return session?.id === 'caller' ? 'danger-full-access' : permission.child },
+    setPreset(request) {
+      permission.child = request.preset
+      return { currentValue: request.preset }
+    },
+    catalog() {
+      return {
+        options: [{ value: 'workspace-write', name: 'Workspace write' }, { value: 'danger-full-access', name: 'Full access' }],
+        defaultPreset: 'workspace-write',
+      }
+    },
+  }
+  const callerModel = { provider: 'alibailian', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+  const h = harness({
+    agentPresets, permissionPresets, callerModel, callerPreset: 'csharp',
+    forkPreset: 'standard', forkModel: { provider: 'other', model: 'stale-model' },
+  })
+
+  const result = await h.call({ action: 'fork', prompt: 'Continue in the branch' })
+  assert.equal(result.session_id, 'forked-1')
+  assert.equal(result.agent_preset, 'csharp')
+  assert.equal(result.model_inherited, true)
+  assert.deepEqual(result.model_selection, { provider: 'alibailian', model: 'deepseek-v4.1-flash', reasoning_effort: 'high' })
+  assert.equal(result.permission_inherited, true)
+  assert.equal(result.permission_preset, 'danger-full-access')
+  assert.equal('settings_warnings' in result, false)
+  assert.deepEqual(presetSelections, [{ id: 'forked-1', preset: 'csharp' }])
+  assert.deepEqual(h.agents.get('forked-1').model.current(), callerModel)
+  assert.equal(agentPresets.presetForSession(h.sessions.get('forked-1')), 'csharp')
+  assert.equal(permissionPresets.current(h.sessions.get('forked-1')), 'danger-full-access')
+  const order = h.ops.map(item => item.op)
+  assert.ok(order.indexOf('modelSelect') < order.indexOf('steer'))
+  assert.ok(order.indexOf('setPreset') < order.indexOf('steer'))
+  const modelSelect = h.ops.find(item => item.op === 'modelSelect')
+  assert.equal(modelSelect.id, 'forked-1')
+
+  // The browser uses the authenticated Host route after its own fork.
+  permission.child = 'workspace-write'
+  await h.ctx.sessionController.fork({ sessionId: 'caller', origin: 'side' })
+  assert.equal(presetById.get('forked-2'), 'standard')
+  const route = h.routes.get('/api/dsh-byplay/sync-branch')
+  assert.ok(route)
+  const response = await route.fetch(new Request('http://local/api/dsh-byplay/sync-branch', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sourceId: 'caller', childId: 'forked-2' }),
+  }))
+  assert.equal(response.status, 200)
+  const body = await response.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.value.applied.agentPreset, 'csharp')
+  assert.deepEqual(body.value.applied.model, callerModel)
+  assert.equal(body.value.applied.permissionPreset, 'danger-full-access')
+  assert.deepEqual(body.value.warnings, [])
+  assert.equal(agentPresets.presetForSession(h.sessions.get('forked-2')), 'csharp')
+  assert.deepEqual(h.agents.get('forked-2').model.current(), callerModel)
+  assert.equal(permissionPresets.current(h.sessions.get('forked-2')), 'danger-full-access')
 })
 
 test('send rejects self, missing sessions, and subagent callers', async () => {
@@ -235,6 +415,8 @@ test('promote forks an ordinary listed Session without origin and archives the s
   assert.equal(result.side_archived, true)
   assert.notEqual(result.session_id, 'side-1')
   assert.equal(result.title, 'Example title')
+  assert.equal(result.permission_inherited, true)
+  assert.equal(result.permission_preset, 'workspace-write')
   const fork = h.ops.find(item => item.op === 'fork')
   assert.deepEqual(fork.request, { sessionId: 'side-1' })
   assert.equal('origin' in fork.request, false)

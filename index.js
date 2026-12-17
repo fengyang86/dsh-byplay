@@ -36,7 +36,7 @@ export const name = 'dsh-byplay'
 
 export const inject = ['tools', 'sessions', 'agents', 'sessionController', 'workspaceRegistry']
 
-const ACTIONS = ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete']
+const ACTIONS = ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete', 'list_presets']
 const MAX_IDS = 12
 const DEFAULT_LIST_LIMIT = 20
 const MAX_LIST_LIMIT = 50
@@ -258,6 +258,205 @@ function cleanText(value, field) {
 function cleanOptionalText(value, field) {
   if (value === undefined) return undefined
   return cleanText(value, field)
+}
+
+function cleanModelSelection(value) {
+  if (value === null || typeof value !== 'object') return undefined
+  const { provider, model, reasoningEffort } = value
+  if (typeof provider !== 'string' || provider.trim() === '' || typeof model !== 'string' || model.trim() === '') {
+    return undefined
+  }
+  const selection = { provider, model }
+  if (typeof reasoningEffort === 'string' && reasoningEffort !== '') selection.reasoningEffort = reasoningEffort
+  return selection
+}
+
+function sameModelSelection(left, right) {
+  return left !== undefined && right !== undefined
+    && left.provider === right.provider
+    && left.model === right.model
+    && (left.reasoningEffort ?? undefined) === (right.reasoningEffort ?? undefined)
+}
+
+function liveModelSelection(agent) {
+  try {
+    return cleanModelSelection(agent?.model?.current?.())
+  } catch {
+    return undefined
+  }
+}
+
+function modelSelectionValue(selection) {
+  return {
+    provider: selection.provider,
+    model: selection.model,
+    ...(selection.reasoningEffort === undefined ? {} : { reasoning_effort: selection.reasoningEffort }),
+  }
+}
+
+/**
+ * Snapshot the settings that belong to one conversation, not to the deployment.
+ * The live Agent is preferred; Session projections cover a source that is only
+ * stored (for example an explicit source id passed to the byplay fork action).
+ */
+async function readSessionSettings(ctx, sessionId, signal) {
+  let live
+  try {
+    live = ctx.agents.get(sessionId)
+  } catch { /* optional read */ }
+  let session = live?.session
+  if (session === undefined) {
+    try {
+      session = ctx.sessions.get(sessionId)
+    } catch { /* optional read */ }
+  }
+  let values
+  try {
+    if (session !== undefined) values = ctx.get?.('sessionProjections')?.getProjections?.(session)?.values
+  } catch { /* projections are an optional fallback */ }
+  if (values === undefined && typeof ctx.sessionController?.projections === 'function') {
+    try {
+      const controller = new AbortController()
+      const result = await ctx.sessionController.projections({ sessionId }, signal ?? controller.signal)
+      if (result !== null && typeof result === 'object' && result.values !== null && typeof result.values === 'object') {
+        values = result.values
+      }
+    } catch { /* best-effort snapshot; unresolved settings are reported by the caller */ }
+  }
+
+  const agentRegistry = ctx.get?.('agentPresets')
+  let agentPreset
+  if (live !== undefined) {
+    try {
+      const recorded = agentRegistry?.presetForSession?.(live.session)
+      if (typeof recorded === 'string' && recorded !== '') agentPreset = recorded
+    } catch { /* fall through to the other readers */ }
+    if (agentPreset === undefined) {
+      try {
+        const composed = agentRegistry?.composedPreset?.(live.ctx)
+        if (typeof composed === 'string' && composed !== '') agentPreset = composed
+      } catch { /* fall through to projections */ }
+    }
+  }
+  if (agentPreset === undefined && typeof values?.agentPreset === 'string' && values.agentPreset !== '') {
+    agentPreset = values.agentPreset
+  }
+
+  let model = liveModelSelection(live)
+  if (model === undefined) model = cleanModelSelection(values?.modelSelection?.next)
+
+  const permissionRegistry = ctx.get?.('permissionPresets')
+  let permissionPreset
+  if (session !== undefined) {
+    try {
+      const current = permissionRegistry?.current?.(session)
+      if (typeof current === 'string' && current !== '') permissionPreset = current
+    } catch { /* fall through to projections */ }
+  }
+  if (permissionPreset === undefined && typeof values?.permissions?.currentValue === 'string'
+    && values.permissions.currentValue !== '') {
+    permissionPreset = values.permissions.currentValue
+  }
+  return { agentPreset, model, permissionPreset }
+}
+
+/**
+ * Apply a captured settings snapshot to a blank target Session through DSH's
+ * own services. Failures are collected as warnings so the caller can report
+ * partial inheritance without discarding an already-created branch.
+ */
+async function applySessionSettings(ctx, targetId, snapshot) {
+  const applied = {}
+  const warnings = []
+  let target
+  try {
+    target = ctx.agents.get(targetId)
+  } catch { /* reported below when a setting needs it */ }
+  let targetSession = target?.session
+  if (targetSession === undefined) {
+    try {
+      targetSession = ctx.sessions.get(targetId)
+    } catch { /* optional */ }
+  }
+
+  const agentRegistry = ctx.get?.('agentPresets')
+  if (snapshot.agentPreset !== undefined) {
+    let current
+    if (target !== undefined) {
+      try {
+        current = agentRegistry?.presetForSession?.(target.session)
+      } catch { /* treat as unapplied */ }
+    }
+    if (current === snapshot.agentPreset) {
+      applied.agentPreset = current
+    } else if (target !== undefined && typeof agentRegistry?.select === 'function') {
+      try {
+        const selected = await agentRegistry.select(target, snapshot.agentPreset)
+        applied.agentPreset = typeof selected === 'string' && selected !== '' ? selected : snapshot.agentPreset
+      } catch (error) {
+        warnings.push(`could not apply agent preset "${snapshot.agentPreset}": ${errorText(error)}`)
+      }
+    } else {
+      warnings.push(`could not apply agent preset "${snapshot.agentPreset}": the agent preset registry is unavailable or the target Agent is not live`)
+    }
+  }
+
+  if (snapshot.model !== undefined) {
+    if (typeof target?.model?.select !== 'function') {
+      warnings.push(`could not inherit model ${snapshot.model.provider}/${snapshot.model.model}: the target Agent has no model controller`)
+    } else {
+      try {
+        target.model.select(snapshot.model)
+        const actual = liveModelSelection(target)
+        if (actual !== undefined && !sameModelSelection(actual, snapshot.model)) {
+          warnings.push(`could not inherit model ${snapshot.model.provider}/${snapshot.model.model}: the target Agent kept ${actual.provider}/${actual.model}`)
+        } else {
+          applied.model = { ...snapshot.model }
+        }
+      } catch (error) {
+        warnings.push(`could not inherit model ${snapshot.model.provider}/${snapshot.model.model}: ${errorText(error)}`)
+      }
+    }
+  }
+
+  const permissionRegistry = ctx.get?.('permissionPresets')
+  if (snapshot.permissionPreset !== undefined) {
+    let current
+    if (targetSession !== undefined) {
+      try {
+        current = permissionRegistry?.current?.(targetSession)
+      } catch { /* treat as unapplied */ }
+    }
+    if (current === snapshot.permissionPreset) {
+      applied.permissionPreset = current
+    } else if (targetSession === undefined || typeof permissionRegistry?.setPreset !== 'function'
+      || permissionRegistry.names?.includes(snapshot.permissionPreset) !== true) {
+      warnings.push(`could not apply permission preset "${snapshot.permissionPreset}": the preset is not selectable on the target Session`)
+    } else {
+      try {
+        const selection = permissionRegistry.setPreset({ sessionId: targetId, preset: snapshot.permissionPreset })
+        const effective = selection?.currentValue ?? permissionRegistry.current?.(targetSession)
+        applied.permissionPreset = typeof effective === 'string' && effective !== '' ? effective : snapshot.permissionPreset
+      } catch (error) {
+        warnings.push(`could not apply permission preset "${snapshot.permissionPreset}": ${errorText(error)}`)
+      }
+    }
+  }
+  return { applied, warnings }
+}
+
+function inheritedSettingsValue(applied) {
+  return {
+    ...(applied.agentPreset === undefined ? {} : { agent_preset: applied.agentPreset }),
+    ...(applied.model === undefined ? {} : {
+      model_inherited: true,
+      model_selection: modelSelectionValue(applied.model),
+    }),
+    ...(applied.permissionPreset === undefined ? {} : {
+      permission_preset: applied.permissionPreset,
+      permission_inherited: true,
+    }),
+  }
 }
 
 function cleanId(value, field) {
@@ -691,12 +890,14 @@ export function apply(ctx) {
     if (summary.running === true || (ctx.agents.get(id)?.status ?? 'idle') !== 'idle') {
       throw new Error(`session "${id}" is running; wait for its current turn to finish before promoting it`)
     }
+    const inheritedSnapshot = await readSessionSettings(ctx, id, new AbortController().signal)
     let childId
     try {
       childId = (await ctx.sessionController.fork({ sessionId: id })).sessionId
     } catch (error) {
       throw new Error(`could not promote Session "${id}": ${error.code ?? 'error'}: ${errorText(error)}`)
     }
+    const inherited = await applySessionSettings(ctx, childId, inheritedSnapshot)
     let acceptedTitle
     try {
       const source = ctx.sessions.get(id)
@@ -724,6 +925,8 @@ export function apply(ctx) {
       listed_in_sidebar: true,
       side_archived: sideArchived,
       ...(acceptedTitle === undefined ? {} : { title: acceptedTitle }),
+      ...inheritedSettingsValue(inherited.applied),
+      ...(inherited.warnings.length === 0 ? {} : { settings_warnings: inherited.warnings }),
       ...(warning === undefined ? {} : { warning }),
       note: 'The promoted Session is a new ordinary Session with the side conversation\'s history up to its latest completed turn. The old side Session is temporary and was archived.',
     }
@@ -806,53 +1009,115 @@ export function apply(ctx) {
     return { messageId: message.id, baselineSeq }
   }
 
+  async function listPresetsAction() {
+    const agentRegistry = ctx.get('agentPresets')
+    const permissionRegistry = ctx.get('permissionPresets')
+    let agentPresets = []
+    let permissionPresets = []
+    let agentWarning
+    let permissionWarning
+    if (agentRegistry !== undefined && typeof agentRegistry.list === 'function') {
+      try {
+        const rows = await agentRegistry.list()
+        const defaultId = typeof agentRegistry.defaultId === 'string' ? agentRegistry.defaultId : undefined
+        agentPresets = (Array.isArray(rows) ? rows : [])
+          .filter(row => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.broken === undefined)
+          .map(row => ({
+            id: row.id,
+            ...(typeof row.name === 'string' && row.name !== '' ? { name: row.name } : {}),
+            ...(typeof row.description === 'string' && row.description !== '' ? { description: row.description } : {}),
+            is_default: row.id === defaultId,
+          }))
+      } catch (error) {
+        agentWarning = `could not read agent presets: ${errorText(error)}`
+      }
+    } else {
+      agentWarning = 'the deployment mounts no agent preset roster'
+    }
+    if (permissionRegistry !== undefined && typeof permissionRegistry.catalog === 'function') {
+      try {
+        const catalog = permissionRegistry.catalog()
+        const defaultPreset = catalog?.defaultPreset
+        const options = Array.isArray(catalog?.options) ? catalog.options : []
+        permissionPresets = options
+          .filter(option => option !== null && typeof option === 'object' && typeof option.value === 'string')
+          .map(option => ({
+            value: option.value,
+            name: typeof option.name === 'string' && option.name !== '' ? option.name : option.value,
+            ...(typeof option.description === 'string' && option.description !== '' ? { description: option.description } : {}),
+            is_default: option.value === defaultPreset,
+          }))
+      } catch (error) {
+        permissionWarning = `could not read permission presets: ${errorText(error)}`
+      }
+    } else if (Array.isArray(permissionRegistry?.names)) {
+      permissionPresets = permissionRegistry.names.map(value => ({ value, name: value, is_default: false }))
+    } else {
+      permissionWarning = 'the deployment mounts no switchable permissionPresets service'
+    }
+    return {
+      action: 'list_presets',
+      agent_presets: agentPresets,
+      permission_presets: permissionPresets,
+      ...(agentWarning === undefined ? {} : { agent_presets_warning: agentWarning }),
+      ...(permissionWarning === undefined ? {} : { permission_presets_warning: permissionWarning }),
+    }
+  }
+
   async function createAction(args, exec, caller) {
     const title = cleanOptionalText(args.title, 'title')
     const prompt = cleanOptionalText(args.prompt, 'prompt')
+    const requestedAgentPreset = cleanOptionalText(args.agent_preset, 'agent_preset')
+    const requestedPermissionPreset = cleanOptionalText(args.permission_preset, 'permission_preset')
+    const permissionPresets = ctx.get('permissionPresets')
+    if (requestedPermissionPreset !== undefined
+      && (permissionPresets === undefined || typeof permissionPresets.setPreset !== 'function'
+        || permissionPresets.names?.includes(requestedPermissionPreset) !== true)) {
+      const available = Array.isArray(permissionPresets?.names) && permissionPresets.names.length > 0
+        ? `; available: ${permissionPresets.names.join(', ')}`
+        : ''
+      throw new ToolArgsError([`permission_preset "${requestedPermissionPreset}" is not available${available}`])
+    }
     const workspace = ctx.workspaceRegistry.list().find(ws => ws.sessionIds.includes(caller.id))
     const request = {}
     if (workspace !== undefined) request.workspaceId = workspace.id
     else if (typeof caller.session?.header?.cwd === 'string' && caller.session.header.cwd !== '') {
       request.cwd = caller.session.header.cwd
     }
-    const preset = cleanOptionalText(args.agent_preset, 'agent_preset')
-    if (preset !== undefined) request.agentPreset = preset
+    // A created Session is independent from the caller: its Agent preset and
+    // permission preset are never inherited. They come from explicit tool
+    // arguments (chosen by the user) or the deployment defaults.
+    if (requestedAgentPreset !== undefined) request.agentPreset = requestedAgentPreset
 
+    const callerModel = liveModelSelection(caller)
     const created = await ctx.sessionController.create(request)
     const id = created.sessionId
-    // Permission policy is a native per-Session concern. A brand-new Session
-    // otherwise starts at the deployment default; the user asked agent-created
-    // ordinary sessions to inherit the caller's current native preset. This
-    // writes the normal permission events through DSH's own service, not a
-    // plugin-owned allow/deny rule.
-    let inheritedPermission
+
+    let appliedSettings = {}
+    let settingsWarnings = []
+    if (callerModel !== undefined) {
+      const inherited = await applySessionSettings(ctx, id, { model: callerModel })
+      appliedSettings = inherited.applied
+      settingsWarnings = inherited.warnings
+    }
+
     let permissionPreset
-    let permissionWarning
-    const presets = ctx.get('permissionPresets')
-    if (presets === undefined || typeof presets.current !== 'function' || typeof presets.setPreset !== 'function') {
-      permissionWarning = 'the deployment mounts no switchable permissionPresets service; the new Session keeps its native default preset'
-    } else {
+    if (requestedPermissionPreset !== undefined) {
       try {
-        const currentPreset = presets.current(caller.session)
-        if (typeof currentPreset === 'string' && currentPreset !== 'custom' && presets.names?.includes(currentPreset) === true) {
-          presets.setPreset({ sessionId: id, preset: currentPreset })
-          inheritedPermission = currentPreset
-          permissionPreset = currentPreset
-        } else {
-          permissionWarning = `caller preset "${String(currentPreset)}" cannot be applied by name; the new Session keeps its native default preset`
-        }
+        const selection = permissionPresets.setPreset({ sessionId: id, preset: requestedPermissionPreset })
+        permissionPreset = typeof selection?.currentValue === 'string' && selection.currentValue !== ''
+          ? selection.currentValue
+          : requestedPermissionPreset
       } catch (error) {
-        // Creation itself succeeded. Never hide it because policy inheritance
-        // could not be applied; report the fallback preset in the result below.
-        permissionWarning = `could not inherit the caller permission preset (${errorText(error)}); the new Session keeps its native default preset`
-        ctx.logger?.warn?.(`[dsh-byplay] could not inherit permission preset for "${id}": ${errorText(error)}`)
+        throw new Error(`created Session "${id}" but could not apply permission preset "${requestedPermissionPreset}": ${errorText(error)}. Retry with action "send" after correcting the Session, or delete it.`)
       }
-      if (permissionPreset === undefined) {
-        try {
-          const effective = presets.current(ctx.sessions.get(id))
-          if (typeof effective === 'string') permissionPreset = effective
-        } catch { /* reporting only */ }
-      }
+    }
+    if (permissionPreset === undefined) {
+      try {
+        const targetSession = ctx.sessions.get(id) ?? ctx.agents.get(id)?.session
+        const effective = permissionPresets?.current?.(targetSession)
+        if (typeof effective === 'string') permissionPreset = effective
+      } catch { /* reporting only */ }
     }
     let acceptedTitle
     if (title !== undefined) {
@@ -868,10 +1133,10 @@ export function apply(ctx) {
       listed_in_sidebar: true,
       ...(acceptedTitle === undefined ? {} : { title: acceptedTitle }),
       ...(created.agentPreset === undefined ? {} : { agent_preset: created.agentPreset }),
-      permission_inherited: inheritedPermission !== undefined,
-      ...(inheritedPermission === undefined ? {} : { inherited_permission_preset: inheritedPermission }),
+      model_inherited: appliedSettings.model !== undefined,
+      ...(appliedSettings.model === undefined ? {} : { model_selection: modelSelectionValue(appliedSettings.model) }),
       ...(permissionPreset === undefined ? {} : { permission_preset: permissionPreset }),
-      ...(permissionWarning === undefined ? {} : { permission_warning: permissionWarning }),
+      ...(settingsWarnings.length === 0 ? {} : { model_warning: settingsWarnings.join('; ') }),
     }
     if (prompt !== undefined) {
       try {
@@ -891,6 +1156,7 @@ export function apply(ctx) {
     const prompt = cleanOptionalText(args.prompt, 'prompt')
     const title = cleanOptionalText(args.title, 'title')
     const sidebar = args.sidebar !== false
+    const inheritedSnapshot = await readSessionSettings(ctx, sourceId, exec.signal)
     const request = { sessionId: sourceId }
     if (args.at_seq !== undefined) {
       if (!Number.isSafeInteger(args.at_seq) || args.at_seq < 0) {
@@ -905,6 +1171,7 @@ export function apply(ctx) {
     } catch (error) {
       throw new Error(`could not fork Session "${sourceId}": ${error.code ?? 'error'}: ${errorText(error)}`)
     }
+    const inherited = await applySessionSettings(ctx, childId, inheritedSnapshot)
     let acceptedTitle
     if (title !== undefined) {
       try {
@@ -920,6 +1187,8 @@ export function apply(ctx) {
       listed_in_sidebar: !sidebar,
       origin: sidebar ? 'side' : 'ordinary',
       ...(acceptedTitle === undefined ? {} : { title: acceptedTitle }),
+      ...inheritedSettingsValue(inherited.applied),
+      ...(inherited.warnings.length === 0 ? {} : { settings_warnings: inherited.warnings }),
       ...(sidebar ? { presentation: 'right_sidebar_when_source_is_on_screen' } : {}),
     }
     if (prompt !== undefined) {
@@ -1052,14 +1321,14 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'byplay',
     host: 'independent',
-    description: 'Create, branch, message, monitor, promote, and permanently delete ordinary user-facing DSH sessions. Use it when the user wants the agent itself to start parallel work in independent visible sessions or in a right-sidebar side branch. Sidebar branches are temporary by default (archived after a DSH restart) until promoted to an ordinary listed Session. Subagent delegation is separate: keep using the official subagent and workflow tools for subagents. Sessions created here follow native DSH permissions, approvals, workspace rules, and persistence.',
+    description: 'Create, branch, message, monitor, promote, and permanently delete ordinary user-facing DSH sessions. Use it when the user wants the agent itself to start parallel work in independent visible sessions or in a right-sidebar side branch. Sidebar branches are temporary by default (archived after a DSH restart) until promoted to an ordinary listed Session. Subagent delegation is separate: keep using the official subagent and workflow tools for subagents. Forked branches inherit the source Session current agent preset, model selection and permission preset. A created Session is independent: it never inherits the caller agent preset or permission preset, but it inherits the caller current model selection when available. Before create, unless the user already explicitly chose them, call action "list_presets" and use ask_user_question so the user can choose the agent preset and permission preset; pass the chosen values as agent_preset and permission_preset (omit a value only when the user has no preference or no options exist).',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
           enum: ACTIONS,
-          description: 'create: new independent listed session (optional initial prompt). fork: branch a session, by default into the right sidebar as a temporary origin=side conversation. send: deliver a message to an existing ordinary session. list: discover ordinary sessions. status: inspect current state and latest answer. wait: wait until tracked work settles or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation). delete: permanently delete a Session (requires confirm: true; a live Session with a captured AgentHandle is released and removed immediately, otherwise it is archived now and physically removed on the next DSH start).',
+          description: 'create: new independent listed session (optional initial prompt); preset and permission are explicit user-chosen values, model selection is inherited from the caller. fork: branch a session, by default into the right sidebar as a temporary origin=side conversation; inherits the source Session current agent preset, model and permission preset. send: deliver a message to an existing ordinary session. list: discover ordinary sessions. list_presets: list the agent presets and permission presets selectable for create, so the agent can let the user choose. status: inspect current state and latest answer. wait: wait until tracked tasks settle or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation) and keep its current settings. delete: permanently delete a Session (requires confirm: true; a live Session with a captured AgentHandle is released and removed immediately, otherwise it is archived now and physically removed on the next DSH start).',
         },
         session_id: {
           type: 'string',
@@ -1089,7 +1358,11 @@ export function apply(ctx) {
         },
         agent_preset: {
           type: 'string',
-          description: 'For create: optional agent preset id. Omit for the deployment default.',
+          description: 'For create: agent preset id chosen by the user (see action "list_presets"). Never copy the caller preset as a substitute for asking the user. Omit only when the user has no preference, in which case the deployment default is used.',
+        },
+        permission_preset: {
+          type: 'string',
+          description: 'For create: permission preset name chosen by the user (see action "list_presets"). It is never inherited from the caller. Omit only when the user has no preference, in which case the deployment default applies.',
         },
         limit: {
           type: 'integer',
@@ -1135,6 +1408,7 @@ export function apply(ctx) {
         case 'wait': value = await waitAction(args, exec); break
         case 'promote': value = await promoteAction(args); break
         case 'delete': value = await deleteAction(args, exec, caller); break
+        case 'list_presets': value = await listPresetsAction(); break
         default: throw new ToolArgsError([`unsupported action "${args.action}"`])
       }
       return JSON.stringify(value, null, 2)
@@ -1180,5 +1454,48 @@ export function apply(ctx) {
         }
       },
     }), 'byplay: delete route')
+
+    scope.effect(() => connection.fetch.register({
+      path: '/api/dsh-byplay/sync-branch',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => {
+        try {
+          const contentType = (request.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
+          if (contentType !== 'application/json') {
+            return new Response('content type must be application/json', { status: 415 })
+          }
+          let payload
+          try {
+            payload = await request.json()
+          } catch {
+            return failure('bad-request', 'body is not JSON', 400)
+          }
+          if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+            return failure('bad-request', 'payload must be an object', 400)
+          }
+          const sourceId = typeof payload.sourceId === 'string' ? payload.sourceId.trim() : ''
+          const childId = typeof payload.childId === 'string' ? payload.childId.trim() : ''
+          if (sourceId === '' || sourceId.length > 200 || childId === '' || childId.length > 200) {
+            return failure('bad-request', 'sourceId and childId must be non-empty strings of at most 200 characters', 400)
+          }
+          if (sourceId === childId) {
+            return failure('bad-request', 'sourceId and childId must name different Sessions', 400)
+          }
+          let target
+          try {
+            target = ctx.agents.get(childId)
+          } catch { /* handled below */ }
+          if (target === undefined) {
+            return failure('sync-failed', `forked Session "${childId}" is not live; its settings were not synchronized`)
+          }
+          const snapshot = await readSessionSettings(ctx, sourceId, new AbortController().signal)
+          const inherited = await applySessionSettings(ctx, childId, snapshot)
+          return Response.json({ ok: true, value: inherited })
+        } catch (error) {
+          return failure('sync-failed', errorText(error))
+        }
+      },
+    }), 'byplay: branch settings route')
   })
 }

@@ -206,6 +206,7 @@ test('the permanent-delete menu row uses the shared MenuItemButton with a leadin
 
 test('side-chat entries stay reachable (header + guide) and a mid-first-turn Session can be forked', async () => {
   const forkCalls = []
+  const syncCalls = []
   const listSnapshot = {
     phase: 'ready',
     ids: ['main'],
@@ -213,6 +214,16 @@ test('side-chat entries stay reachable (header + guide) and a mid-first-turn Ses
   }
   const entries = [{ type: 'event', event: { type: 'turn/start', seq: 7 } }]
   const h = applyHarness({
+    sandbox: {
+      fetch: async (url, init) => {
+        syncCalls.push({ url, init })
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { ok: true, value: { applied: { agentPreset: 'csharp', model: { provider: 'p', model: 'm' }, permissionPreset: 'danger-full-access' }, warnings: [] } } },
+        }
+      },
+    },
     list: { getSnapshot: () => listSnapshot, subscribe: () => () => {} },
     binding: () => ({ eventSource: { getSnapshot: () => ({ entries }) } }),
     fork: async (options) => { forkCalls.push(options); return 'side-child' },
@@ -226,6 +237,10 @@ test('side-chat entries stay reachable (header + guide) and a mid-first-turn Ses
   assert.deepEqual(JSON.parse(JSON.stringify(forkCalls[0])), {
     sessionId: 'main', increaseTitle: false, origin: 'side', atSeq: 7,
   })
+  assert.equal(syncCalls.length, 1)
+  assert.equal(syncCalls[0].url, './api/dsh-byplay/sync-branch')
+  assert.equal(syncCalls[0].init.method, 'POST')
+  assert.deepEqual(JSON.parse(syncCalls[0].init.body), { sourceId: 'main', childId: 'side-child' })
   assert.equal(h.getOpen()[0], 'dsh-resource://byplay/session/side-child')
 
   const guide = h.slots.find(slot => slot.options.name === 'sidebar.right.tab.guide.entry')

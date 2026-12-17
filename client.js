@@ -365,6 +365,42 @@ window.__ModuleLoader__.load({
     //#region actions
 
     /**
+     * Synchronize the blank fork child with the source Session's effective
+     * settings (agent preset, model/effort, permission preset) through the Host.
+     * @param {string} sourceId - Source Session id.
+     * @param {string} childId - Newly forked child Session id.
+     * @returns {Promise<{applied: object, warnings: string[]}>} applied settings and warnings.
+     */
+    async function syncInheritedSettings(sourceId, childId) {
+      const url = './api/dsh-byplay/sync-branch'
+      try {
+        if (typeof fetch !== 'function') return { applied: {}, warnings: [`could not synchronize inherited settings: fetch is unavailable`] }
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sourceId, childId }),
+        })
+        let payload
+        try {
+          payload = await response.json()
+        } catch {
+          throw new Error(`settings sync failed (HTTP ${response.status})`)
+        }
+        if (payload?.ok !== true) {
+          throw new Error(payload?.error?.message ?? `settings sync failed (HTTP ${response.status})`)
+        }
+        const value = payload.value ?? {}
+        const warnings = Array.isArray(value.warnings) ? value.warnings.filter(item => typeof item === 'string') : []
+        if (warnings.length > 0) console.warn('[dsh-byplay] inherited branch settings were only partially applied', warnings)
+        return { applied: value.applied ?? {}, warnings }
+      } catch (error) {
+        const message = `could not synchronize inherited settings: ${errorText(error)}`
+        console.warn('[dsh-byplay]', message)
+        return { applied: {}, warnings: [message] }
+      }
+    }
+
+    /**
      * Fork a session into a side-origin branch and open it in the right sidebar.
      * @param {object} ctx - Client plugin context.
      * @param {string} parentId - Source session id.
@@ -376,6 +412,7 @@ window.__ModuleLoader__.load({
       const options = { sessionId: parentId, increaseTitle: false, origin: 'side' }
       if (Number.isFinite(atSeq)) options.atSeq = atSeq
       const childId = await ctx.sessions.fork(options)
+      await syncInheritedSettings(parentId, childId)
       const parent = ctx.sessions.list?.getSnapshot()?.byId?.[parentId]
       const title = typeof parent?.displayTitle === 'string' && parent.displayTitle !== ''
         ? `${parent.displayTitle} · ${t('turn.open')}`
@@ -1251,13 +1288,15 @@ window.__ModuleLoader__.load({
        */
       async function promoteSession(sessionId, tabId) {
         const childId = await ctx.sessions.fork({ sessionId, increaseTitle: false })
-        let warning = ''
+        const inherited = await syncInheritedSettings(sessionId, childId)
+        let warning = inherited.warnings.join('; ')
         const workspaces = workspacesService()
         if (workspaces !== undefined) {
           try {
             await workspaces.archiveSession(sessionId)
           } catch (error) {
-            warning = `已创建普通会话，但旧侧栏会话归档失败：${errorText(error)}`
+            const archiveWarning = `已创建普通会话，但旧侧栏会话归档失败：${errorText(error)}`
+            warning = warning === '' ? archiveWarning : `${warning}; ${archiveWarning}`
             console.warn('[dsh-byplay] promoted but could not archive the side Session', error)
           }
         }
