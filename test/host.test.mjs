@@ -187,12 +187,13 @@ test('registers one model-facing tool with a strict schema', () => {
   assert.equal(h.tool.name, 'byplay')
   assert.equal(h.tool.host, 'independent')
   assert.deepEqual(h.tool.parameters.required, ['action'])
-  assert.deepEqual(h.tool.parameters.properties.action.enum, ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete', 'list_presets'])
+  assert.deepEqual(h.tool.parameters.properties.action.enum, ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete', 'list_presets', 'reply_to_parent'])
   assert.equal(h.tool.parameters.additionalProperties, false)
   assert.equal(h.tool.parameters.properties.confirm.type, 'boolean')
   assert.equal(h.tool.parameters.properties.agent_preset.type, 'string')
   assert.equal(h.tool.parameters.properties.permission_preset.type, 'string')
   assert.match(h.tool.description, /call action "list_presets" and use ask_user_question/)
+  assert.match(h.tool.description, /reply_to_parent is an explicit one-way report/)
 })
 
 test('create stays independent: inherits only the caller model, keeps native presets by default, and delivers a frozen message', async () => {
@@ -403,6 +404,63 @@ test('send rejects self, missing sessions, and subagent callers', async () => {
     () => h.tool.execute({ action: 'list' }, { agent: subagent, signal: h.signal }),
     /inside a subagent keep using the shipped subagent tools/,
   )
+})
+
+test('reply_to_parent explicitly sends one attributed report only to the side conversation parent', async () => {
+  const h = harness()
+  const parentSession = { id: 'main', header: { cwd: 'D:\\work' }, seq: 7, async readEvents() { return [] } }
+  const parent = {
+    id: 'main',
+    status: 'idle',
+    session: parentSession,
+    steer(message) { h.ops.push({ op: 'steer', id: 'main', message }) },
+  }
+  h.sessions.set('main', parentSession)
+  h.agents.set('main', parent)
+  h.caller.session.header.origin = 'side'
+  h.caller.session.header.parentSession = 'main'
+
+  const result = await h.call({ action: 'reply_to_parent', prompt: 'Final result: 42' })
+  assert.equal(result.action, 'reply_to_parent')
+  assert.equal(result.parent_session_id, 'main')
+  assert.equal(result.message_accepted, true)
+  assert.equal(result.task_baseline_seq, 6)
+  assert.match(result.note, /one-way report/)
+
+  const steers = h.ops.filter(item => item.op === 'steer')
+  assert.equal(steers.length, 1)
+  assert.equal(steers[0].id, 'main')
+  assert.equal(Object.isFrozen(steers[0].message), true)
+  assert.equal(steers[0].message.role, 'user')
+  assert.equal(steers[0].message.source.kind, 'agent-message')
+  assert.equal(steers[0].message.source.form, 'relay')
+  assert.equal(steers[0].message.source.senderSessionId, 'caller')
+  assert.match(steers[0].message.content[0].text, /^Session caller sent a message:/)
+  assert.equal(steers[0].message.content[1].text, 'Final result: 42')
+  assert.equal(h.ops.some(item => item.op === 'steer' && item.id === 'caller'), false)
+})
+
+test('reply_to_parent is refused outside a side conversation and when the side has no parent', async () => {
+  const h = harness()
+  await assert.rejects(
+    () => h.call({ action: 'reply_to_parent', prompt: 'report' }),
+    /only available inside a sidebar side conversation/,
+  )
+  h.caller.session.header.origin = 'side'
+  await assert.rejects(
+    () => h.call({ action: 'reply_to_parent', prompt: 'report' }),
+    /has no parent Session to reply to/,
+  )
+  h.caller.session.header.parentSession = 'missing-parent'
+  await assert.rejects(
+    () => h.call({ action: 'reply_to_parent', prompt: 'report' }),
+    /session\/not-found/,
+  )
+  await assert.rejects(
+    () => h.call({ action: 'reply_to_parent', prompt: '   ' }),
+    /prompt must contain non-whitespace text/,
+  )
+  assert.equal(h.ops.some(item => item.op === 'steer'), false)
 })
 
 test('invalid arguments are rejected with a clear message', async () => {

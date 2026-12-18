@@ -36,7 +36,7 @@ export const name = 'dsh-byplay'
 
 export const inject = ['tools', 'sessions', 'agents', 'sessionController', 'workspaceRegistry']
 
-const ACTIONS = ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete', 'list_presets']
+const ACTIONS = ['create', 'fork', 'send', 'list', 'status', 'wait', 'promote', 'delete', 'list_presets', 'reply_to_parent']
 const MAX_IDS = 12
 const DEFAULT_LIST_LIMIT = 20
 const MAX_LIST_LIMIT = 50
@@ -1383,6 +1383,29 @@ export function apply(ctx) {
     }
   }
 
+  async function replyToParentAction(args, exec, caller) {
+    const header = caller.session?.header
+    if (header?.origin !== 'side') {
+      throw new ToolContextUnavailableError('reply_to_parent is only available inside a sidebar side conversation (origin: "side")')
+    }
+    const parentId = typeof header.parentSession === 'string' ? header.parentSession.trim() : ''
+    if (parentId === '') {
+      throw new Error('this sidebar side conversation has no parent Session to reply to')
+    }
+    const prompt = cleanText(args.prompt, 'prompt')
+    // Explicit one-way report only. It never runs on turn/end and never wakes
+    // the side conversation again, so it cannot start an automatic ping-pong.
+    const delivered = await dispatchTask(caller, parentId, prompt, exec.signal)
+    return {
+      action: 'reply_to_parent',
+      parent_session_id: parentId,
+      message_accepted: true,
+      message_id: delivered.messageId,
+      task_baseline_seq: delivered.baselineSeq,
+      note: 'Accepted into the parent Session inbox as a one-way report from this side conversation. It is not an automatic reply and does not request another round.',
+    }
+  }
+
   async function promoteAction(args) {
     const targetId = cleanId(args.session_id, 'session_id')
     return promoteSideSession(targetId)
@@ -1486,18 +1509,18 @@ export function apply(ctx) {
   ctx.tools.register({
     name: 'byplay',
     host: 'independent',
-    description: 'Create, branch, message, monitor, promote, and permanently delete ordinary user-facing DSH sessions. Use it when the user wants the agent itself to start parallel work in independent visible sessions or in a right-sidebar side branch. Sidebar branches are temporary by default (archived after a DSH restart) until promoted to an ordinary listed Session. Subagent delegation is separate: keep using the official subagent and workflow tools for subagents. Forked branches inherit the source Session current agent preset, model selection and permission preset. A created Session is independent: it never inherits the caller agent preset or permission preset, but it inherits the caller current model selection when available. Before create, unless the user already explicitly chose them, call action "list_presets" and use ask_user_question so the user can choose the agent preset and permission preset; pass the chosen values as agent_preset and permission_preset (omit a value only when the user has no preference or no options exist).',
+    description: 'Create, branch, message, monitor, promote, and permanently delete ordinary user-facing DSH sessions. Use it when the user wants the agent itself to start parallel work in independent visible sessions or in a right-sidebar side branch. Sidebar branches are temporary by default (archived after a DSH restart) until promoted to an ordinary listed Session. Subagent delegation is separate: keep using the official subagent and workflow tools for subagents. Forked branches inherit the source Session current agent preset, model selection and permission preset. A created Session is independent: it never inherits the caller agent preset or permission preset, but it inherits the caller current model selection when available. Before create, unless the user already explicitly chose them, call action "list_presets" and use ask_user_question so the user can choose the agent preset and permission preset; pass the chosen values as agent_preset and permission_preset (omit a value only when the user has no preference or no options exist). Inside a sidebar side conversation, when the user asks to report results back to the main Session, or a delegated task explicitly asks for a report, finish the substantive work and call reply_to_parent once with the final result. reply_to_parent is an explicit one-way report to the parent Session and never runs automatically; do not use it for acknowledgements or repeated chat, and do not auto-reply to a report you receive.',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
           enum: ACTIONS,
-          description: 'create: new independent listed session (optional initial prompt); preset and permission are explicit user-chosen values, model selection is inherited from the caller. fork: branch a session, by default into the right sidebar as a temporary origin=side conversation; inherits the source Session current agent preset, model and permission preset. send: deliver a message to an existing ordinary session. list: discover ordinary sessions. list_presets: list the agent presets and permission presets selectable for create, so the agent can let the user choose. status: inspect current state and latest answer. wait: wait until tracked tasks settle or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation) and keep its current settings. delete: permanently delete a Session (requires confirm: true; an Agent loaded after this plugin generation with a captured AgentHandle, or a loaded Session whose Agent is already gone with a captured SessionStore detach capability, is released and removed immediately; a Session or Agent loaded before this plugin generation is archived now and physically removed on the next DSH start, with pending_reason explaining why).',
+          description: 'create: new independent listed session (optional initial prompt); preset and permission are explicit user-chosen values, model selection is inherited from the caller. fork: branch a session, by default into the right sidebar as a temporary origin=side conversation; inherits the source Session current agent preset, model and permission preset. send: deliver a message to an existing ordinary session. reply_to_parent: for a sidebar side conversation only, explicitly send one one-way report to its parent main Session (no session_id needed, never automatic). list: discover ordinary sessions. list_presets: list the agent presets and permission presets selectable for create, so the agent can let the user choose. status: inspect current state and latest answer. wait: wait until tracked tasks settle or timeout. promote: convert a temporary side conversation into a new ordinary listed Session (archives the side conversation) and keep its current settings. delete: permanently delete a Session (requires confirm: true; an Agent loaded after this plugin generation with a captured AgentHandle, or a loaded Session whose Agent is already gone with a captured SessionStore detach capability, is released and removed immediately; a Session or Agent loaded before this plugin generation is archived now and physically removed on the next DSH start, with pending_reason explaining why).',
         },
         session_id: {
           type: 'string',
-          description: 'Target session for send, source session for fork (default: current session), single target for status, the side conversation for promote, or the Session for delete. Required for send, promote, and delete.',
+          description: 'Target session for send, source session for fork (default: current session), single target for status, the side conversation for promote, or the Session for delete. Required for send, promote, and delete. Not used by reply_to_parent, which always targets the calling side conversation\'s parent.',
         },
         session_ids: {
           type: 'array',
@@ -1506,7 +1529,7 @@ export function apply(ctx) {
         },
         prompt: {
           type: 'string',
-          description: 'Task text to deliver as an attributed agent-message. Optional for create/fork (omit to create an idle session); required for send. Delivery is a fire-and-forget inbox acceptance, not a reply.',
+          description: 'Task text to deliver as an attributed agent-message. Optional for create/fork (omit to create an idle session); required for send and reply_to_parent. For reply_to_parent, pass the final result or report for the main Session. Delivery is a fire-and-forget inbox acceptance, not a reply.',
         },
         title: {
           type: 'string',
@@ -1574,6 +1597,7 @@ export function apply(ctx) {
         case 'promote': value = await promoteAction(args); break
         case 'delete': value = await deleteAction(args, exec, caller); break
         case 'list_presets': value = await listPresetsAction(); break
+        case 'reply_to_parent': value = await replyToParentAction(args, exec, caller); break
         default: throw new ToolArgsError([`unsupported action "${args.action}"`])
       }
       return JSON.stringify(value, null, 2)
